@@ -64,6 +64,9 @@ impl fmt::Debug for Db {
     }
 }
 
+// Let the SQLite worker run ahead during batched reads without an unbounded row queue.
+const SQLITE_ROW_BUFFER: usize = 256;
+
 static MEMORY: AtomicU64 = AtomicU64::new(0);
 
 impl Db {
@@ -82,7 +85,7 @@ impl Db {
                 .map_err(|e| HyveError::internal(format!("invalid SQLite URL `{url}`: {e}")))?;
             Pool::Sqlite(
                 SqlitePoolOptions::new()
-                    .connect_with(opts)
+                    .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
                     .await
                     .map_err(driver::error)?,
             )
@@ -134,7 +137,7 @@ impl Db {
             .max_connections(4)
             .idle_timeout(None)
             .max_lifetime(None)
-            .connect_with(opts)
+            .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
             .await
             .expect("Db::in_memory: SQLite in memory");
         Db {
