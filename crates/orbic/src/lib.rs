@@ -47,6 +47,9 @@ pub use orbic_adapter_http::{HttpApp, HttpConfig, HttpError, ServerListener};
 pub use orbic_auth::{AuthConfig, AuthGuard, Client, SessionUser, SignedIn};
 #[cfg(feature = "server")]
 pub use orbic_cache::{Cache, CacheOpts};
+/// Timing for [`BackendComponent::scheduled`]: a fixed interval or a UTC cron.
+#[cfg(feature = "jobs")]
+pub use orbic_core::Schedule;
 #[cfg(feature = "server")]
 pub use orbic_core::{
     AssemblyError, BackendComponent, Credential, OrbicApp, Pipeline, Principal, RateLimit,

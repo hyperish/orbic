@@ -65,7 +65,16 @@ async fn worker(task: ScheduledTask, queue: JobQueue, scope: Scope) {
                             Err(error) if error.is_retryable() => {
                                 Outcome::Retry(error.to_public().code().to_owned())
                             }
-                            Err(error) => Outcome::Reconcile(error.to_public().code().to_owned()),
+                            // The run's external effects are unknown: keep the
+                            // job for reconciliation, but say so.
+                            Err(error) => {
+                                eprintln!(
+                                    "orbic: schedule {} failed with `{}`; the run is held for reconciliation",
+                                    task.name,
+                                    error.code()
+                                );
+                                Outcome::Reconcile(error.to_public().code().to_owned())
+                            }
                         }
                     }
                 })

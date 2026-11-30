@@ -100,10 +100,17 @@ return 1"#,
                 r#"
 local n = tonumber(redis.call('GET',KEYS[1]) or '0')
 local limit = tonumber(ARGV[1])
-if n >= limit then return {0,0,redis.call('PTTL',KEYS[1])} end
+-- No key (a zero limit, or a zero window already expired) or no TTL: the
+-- reset is a whole window, as for the in-memory counter.
+local function reset()
+    local t = redis.call('PTTL',KEYS[1])
+    if t < 0 then return tonumber(ARGV[2]) end
+    return t
+end
+if n >= limit then return {0,0,reset()} end
 n = redis.call('INCR',KEYS[1])
 if n == 1 then redis.call('PEXPIRE',KEYS[1],ARGV[2]) end
-return {1,limit-n,redis.call('PTTL',KEYS[1])}"#,
+return {1,limit-n,reset()}"#,
                 vec![self.key("rate", key.as_str())],
                 vec![i64::from(limit).into(), millis(window).into()],
             )

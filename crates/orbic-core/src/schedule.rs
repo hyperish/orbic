@@ -56,16 +56,34 @@ impl Declaration {
 
 impl crate::BackendComponent {
     /// Runs a component function periodically, beginning after one interval.
+    ///
+    /// The schedule is named after the handler's type. Closures declared in
+    /// one function share a type name, so a repeated name within this
+    /// component gets `#2`, `#3`, … in declaration order: reordering those
+    /// declarations renames them. Use [`scheduled`](Self::scheduled) for a
+    /// name that survives renames and reordering.
     pub fn every<F, Fut>(self, interval: &str, handler: F) -> Self
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HyveResult<()>> + Send + 'static,
     {
-        self.scheduled(
-            std::any::type_name::<F>(),
-            Schedule::every(interval),
-            handler,
-        )
+        let base = std::any::type_name::<F>();
+        let taken = self
+            .timers
+            .iter()
+            .filter(|t| {
+                t.name == base
+                    || t.name
+                        .strip_prefix(base)
+                        .is_some_and(|rest| rest.starts_with('#'))
+            })
+            .count();
+        let name = if taken == 0 {
+            base.to_owned()
+        } else {
+            format!("{base}#{}", taken + 1)
+        };
+        self.scheduled(&name, Schedule::every(interval), handler)
     }
 
     /// Registers a named durable timer. Its name survives function renames.
