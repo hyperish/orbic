@@ -651,6 +651,12 @@ fn error_body(e: &HyveError, fast: bool, retry_after: Option<u64>) -> http::Resp
     out
 }
 
+/// The defaults a framework-built answer may replace: a page's content
+/// policy and an asset's caching.
+fn overridable(name: &HeaderName) -> bool {
+    name == header::CONTENT_SECURITY_POLICY || name == header::CACHE_CONTROL
+}
+
 /// Headers every answer carries.
 fn finish<B>(
     mut r: http::Response<B>,
@@ -659,7 +665,14 @@ fn finish<B>(
 ) -> http::Response<B> {
     let h = r.headers_mut();
     for (name, value) in SECURITY_HEADERS {
-        h.entry(name).or_insert(HeaderValue::from_static(value));
+        // Page and asset answers from the site adapter set their own policy
+        // and caching; app handlers cannot set headers at all. Everything
+        // else is the same on every answer.
+        if overridable(&name) {
+            h.entry(name).or_insert(HeaderValue::from_static(value));
+        } else {
+            h.insert(name, HeaderValue::from_static(value));
+        }
     }
     if let Ok(v) = HeaderValue::from_str(id.as_str()) {
         h.insert(HeaderName::from_static(HEADER_REQUEST_ID), v);
@@ -890,6 +903,37 @@ mod tests {
         assert_eq!(
             rail(&h, false).unwrap(),
             (Rail::Fast, Some(("f".into(), 255)))
+        );
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    #[test]
+    fn only_policy_and_caching_are_replaceable() {
+        let r = http::Response::builder()
+            .header(header::CONTENT_SECURITY_POLICY, "default-src 'self'")
+            .header(header::CACHE_CONTROL, "public, max-age=60")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "sniff")
+            .header(header::STRICT_TRANSPORT_SECURITY, "max-age=0")
+            .header(header::REFERRER_POLICY, "unsafe-url")
+            .body(())
+            .unwrap();
+        let r = finish(r, &RequestId::new(), None);
+        let get = |n: HeaderName| r.headers().get(n).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(get(header::CONTENT_SECURITY_POLICY), "default-src 'self'");
+        assert_eq!(get(header::CACHE_CONTROL), "public, max-age=60");
+        assert_eq!(get(header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+        assert_eq!(get(header::STRICT_TRANSPORT_SECURITY), "max-age=31536000");
+        assert_eq!(get(header::REFERRER_POLICY), "no-referrer");
+        assert_eq!(
+            r.headers()
+                .get_all(header::X_CONTENT_TYPE_OPTIONS)
+                .iter()
+                .count(),
+            1
         );
     }
 }
