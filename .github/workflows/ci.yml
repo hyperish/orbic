@@ -9,8 +9,8 @@ on:
 
 env:
   # Use the sibling revisions exercised together in platform acceptance.
-  HYVE_REF: 3870159a603b2acfe5e18382d83cdca2fe7f4bb5
-  SERGE_REF: 41bed229409b2623851084c1b2669bba533772d2
+  HYVE_REF: 51f39ea406bb3569e6d1f4e8a4174fc3b6e2b9fb
+  SERGE_REF: 300f791ea1faa2d7d6850dfebae281a13131a403
   CARGO_TERM_COLOR: always
   # Must match `rust-version` in Cargo.toml (hyperish/docs 05-development-rules.md §8).
   MSRV: "1.94"
