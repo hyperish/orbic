@@ -61,3 +61,39 @@ async fn component_timer_runs_only_in_the_server_with_its_dependencies() {
             .is_err()
     );
 }
+
+/// Closures in one component share a type name; `every` keeps them apart
+/// by declaration order, while explicit names must still be unique.
+#[test]
+fn closures_in_one_component_get_distinct_schedule_names() {
+    let pipeline = OrbicApp::new()
+        .mount(
+            "/jobs",
+            component()
+                .every("1m", || async { Ok(()) })
+                .every("1h", || async { Ok(()) })
+                .every("1d", || async { Ok(()) }),
+        )
+        .build()
+        .unwrap();
+    let names: Vec<_> = pipeline
+        .schedules()
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert_eq!(names.len(), 3);
+    assert!(!names[0].contains('#'), "{names:?}");
+    assert!(
+        names[1].ends_with("#2") && names[2].ends_with("#3"),
+        "{names:?}"
+    );
+    let duplicate = OrbicApp::new()
+        .mount(
+            "/jobs",
+            component()
+                .scheduled("sweep", orbic::Schedule::every("1m"), || async { Ok(()) })
+                .scheduled("sweep", orbic::Schedule::every("1h"), || async { Ok(()) }),
+        )
+        .build();
+    assert!(duplicate.is_err());
+}
