@@ -174,6 +174,9 @@ struct Assembly {
     timers: Vec<crate::ScheduledTask>,
     routes: Vec<Route>,
     problems: Vec<String>,
+    /// Components walked so far: keeps guard keys of siblings at one prefix
+    /// apart, and stays the same across replicas built from the same code.
+    components: usize,
 }
 
 impl Assembly {
@@ -186,6 +189,8 @@ impl Assembly {
         provided: &[ContextNeed],
     ) -> Scope {
         let scope = parent.child();
+        let component = self.components;
+        self.components += 1;
         let mut provided = provided.to_vec();
         for (need, provide) in c.provides {
             provide(&scope);
@@ -217,7 +222,8 @@ impl Assembly {
                 }
             }
             provided.extend(g.provides());
-            let guard_key: Arc<str> = format!("{prefix}#{}:{}", guards.len(), g.name()).into();
+            let guard_key: Arc<str> =
+                format!("{prefix}#{component}.{}:{}", guards.len(), g.name()).into();
             guards.push((g, guard_key));
         }
         let has_cache = provided

@@ -356,3 +356,38 @@ async fn rate_limits_count_per_principal_or_address_and_reset() {
         "rate_limited"
     );
 }
+
+/// Sibling components mounted at the same prefix each count against their
+/// own limit, not a shared one.
+#[hyve::test]
+async fn sibling_limits_at_one_prefix_count_apart() {
+    let time = ManualClock::new();
+    let app = OrbicApp::new()
+        .provide(Cache::in_memory_with(100, time.clock()))
+        .provide(Counter::default())
+        .mount(
+            "/v1",
+            component()
+                .get("/peek", peek)
+                .wrap(RateLimit::per_minute(1)),
+        )
+        .mount(
+            "/v1",
+            component()
+                .get("/other", peek)
+                .wrap(RateLimit::per_minute(5)),
+        )
+        .build()
+        .unwrap();
+    let at = |path: &str| {
+        let mut r = req(Method::Get, path, None, None, None);
+        r.meta.client_addr = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
+        r
+    };
+    for _ in 0..3 {
+        assert!(app.dispatch(at("/v1/other")).await.outcome.is_ok());
+    }
+    assert!(app.dispatch(at("/v1/peek")).await.outcome.is_ok());
+    assert_eq!(code(&app.dispatch(at("/v1/peek")).await), "rate_limited");
+    assert!(app.dispatch(at("/v1/other")).await.outcome.is_ok());
+}
