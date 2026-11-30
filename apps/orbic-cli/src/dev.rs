@@ -276,10 +276,18 @@ pub(crate) fn harness(
             "hyve-orbic: the operational dialect is PostgreSQL but {POSTGRES_URL_ENV} is not set; the local development database is SQLite, where a `sql!` verified only on PostgreSQL returns an error"
         );
     }
-    // Earlier CLI releases store the workspace's SQLite data here as well.
+    // A target directory inside the workspace is its own: keep the name
+    // earlier CLI releases used there, so existing data reopens. One shared
+    // by several workspaces (CARGO_TARGET_DIR elsewhere) gets a file per
+    // workspace, or their schemas and rows would mix.
     let dir = ws.target.join("orbic-preview");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let url = format!("sqlite:{}?mode=rwc", dir.join("db.sqlite").display());
+    let file = if ws.target.starts_with(&ws.root) {
+        "db.sqlite".to_owned()
+    } else {
+        format!("{}.sqlite", workspace_database_name(&ws.root))
+    };
+    let url = format!("sqlite:{}?mode=rwc", dir.join(file).display());
     Ok(Some(Harness {
         root,
         url: Some(url),
@@ -570,6 +578,34 @@ mod tests {
         assert_eq!(ws.servers[0].bin, "app");
         // None declared.
         assert!(parse(&meta("null", &["app"])).unwrap().servers.is_empty());
+    }
+
+    #[test]
+    fn a_shared_target_directory_gets_one_database_per_workspace() {
+        let base = std::env::temp_dir().join(format!("orbic-dev-db-{}", std::process::id()));
+        let shared = base.join("shared-target");
+        let url = |name: &str, target: Option<&Path>| {
+            let root = base.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("hyve.toml"), "[orbic]\ndialect = \"sqlite\"\n").unwrap();
+            let ws = Workspace {
+                target: target.map_or_else(|| root.join("target"), Path::to_path_buf),
+                root,
+                members: Vec::new(),
+                servers: Vec::new(),
+            };
+            harness(&ws, |_| None).unwrap().unwrap().url.unwrap()
+        };
+        // Its own target directory: the name earlier releases used.
+        assert!(url("own", None).ends_with("target/orbic-preview/db.sqlite?mode=rwc"));
+        let a = url("a", Some(&shared));
+        let b = url("b", Some(&shared));
+        assert_ne!(a, b);
+        assert!(
+            a.contains("shared-target/orbic-preview/orbic_preview_"),
+            "{a}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
