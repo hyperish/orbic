@@ -247,6 +247,21 @@ async fn independent_clients_share_loads_invalidation_limits_and_reservations() 
             .unwrap()
             .allowed
     );
+    // A zero limit refuses (no negative PTTL from a missing key), and a zero
+    // window still answers.
+    let refused = a.count_request("blocked", "p", 0, window).await.unwrap();
+    assert!(!refused.allowed);
+    assert_eq!((refused.remaining, refused.reset), (0, window));
+    let instant = a
+        .count_request("instant", "p", 5, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(instant.allowed);
+    assert!(
+        instant.reset <= Duration::from_millis(1),
+        "{:?}",
+        instant.reset
+    );
     let id = IdempotencyKey {
         principal: "alice".into(),
         method: "POST",
