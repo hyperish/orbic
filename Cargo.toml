@@ -49,7 +49,8 @@ orbic-storage = { path = "crates/orbic-storage", version = "=0.1.1" }
 
 # hyve, unpublished: sibling path plus the exact prerelease version
 # (hyperish/docs 05-development-rules.md §5). Publishing keeps only the version.
-hyve = { path = "../hyve/crates/hyve", version = "=0.1.1" }
+# Without the `hyve` command, which the package builds by default from 0.1.2 on.
+hyve = { path = "../hyve/crates/hyve", version = "=0.1.1", default-features = false }
 hyve-config = { path = "../hyve/crates/hyve-config", version = "=0.1.1" }
 hyve-diagnostics = { path = "../hyve/crates/hyve-diagnostics", version = "=0.1.1" }
 hyve-parser = { path = "../hyve/crates/hyve-parser", version = "=0.1.1" }
