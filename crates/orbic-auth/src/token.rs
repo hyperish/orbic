@@ -4,6 +4,7 @@
 
 use hyve::HyveError;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -46,10 +47,12 @@ pub fn key(namespace: &str, token: &str) -> String {
     out
 }
 
-/// Equality that takes the same time wherever the inputs differ.
+/// Byte equality of a sent and a stored credential. Different lengths are
+/// unequal at once; equal lengths are compared by `subtle`, which keeps the
+/// compiler from branching on the contents. That is best effort: neither
+/// Rust nor LLVM can guarantee constant time (`std::hint::black_box`).
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
 #[cfg(test)]
@@ -67,5 +70,25 @@ mod tests {
         assert_eq!(key("s", "x").len(), 2 + 64);
         assert_ne!(key("s", "x"), key("r", "x"));
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
+    }
+
+    // Behaviour only: whether the time is independent of the contents is a
+    // property of the generated machine code and cannot be unit-tested.
+    #[test]
+    fn same_compares_whole_values() {
+        let t = new().unwrap();
+        assert!(same(&t, &t.clone()));
+        assert!(same("", ""));
+        // A difference at the first, a middle and the last byte.
+        for i in [0, t.len() / 2, t.len() - 1] {
+            let mut other = t.clone().into_bytes();
+            other[i] = if other[i] == b'A' { b'B' } else { b'A' };
+            assert!(!same(&t, std::str::from_utf8(&other).unwrap()), "{i}");
+        }
+        // Different lengths, either side, including a prefix and empty.
+        assert!(!same(&t, &t[..t.len() - 1]) && !same(&t[..t.len() - 1], &t));
+        assert!(!same("", "a") && !same("a", ""));
+        // Bytes, not characters: equal-looking text is not equal.
+        assert!(!same("\u{e9}", "e\u{301}"));
     }
 }
