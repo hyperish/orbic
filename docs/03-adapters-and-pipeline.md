@@ -63,7 +63,7 @@ Orbic의 배포 단위는 네이티브 HTTP 서버 실행 파일입니다. 앱 �
 
 Phase 2의 `orbic-storage`는 대용량 파일을 다루는 앱이 선택합니다. 로컬 디스크에 저장할 수 있고, 객체 저장소를 선택한 앱은 S3 호환 엔드포인트를 설정합니다. 멀티파트 업로드는 권한 확인 후 파트별 서명 URL을 발급하고, 재시도 시 같은 업로드를 이어갑니다. 전체 크기와 SHA-256을 검증한 뒤에만 파일을 공개합니다.
 
-앱이 `orbic`의 `storage` 피처를 켜면 `orbic::storage::DiskStorage`를, `storage-s3`를 켜면 `ObjectStorage`도 쓸 수 있습니다. 가드가 인증한 `Principal`과 예상 `Integrity`로 업로드를 시작하고 재시도할 때 같은 ID를 사용합니다. 앱 전용 디렉터리 또는 비공개 버킷에 저장합니다. 디스크에서는 `open`, 객체 저장소에서는 `download_url`이 소유권과 검증 완료 상태를 확인합니다. `bash scripts/test-storage-s3.sh`는 임시 로컬 서버에서 실제 서명 PUT, 파트 교체, 재개, 완료와 다운로드 검사를 실행합니다. [디스크](../crates/orbic-storage/src/disk.rs) · [객체 저장소](../crates/orbic-storage/src/object.rs) · [통합 테스트](../crates/orbic-storage/tests/object.rs)
+앱이 `orbic`의 `storage` 피처를 켜면 `orbic::storage::DiskStorage`를, `storage-s3`를 켜면 `ObjectStorage`도 쓸 수 있습니다. 가드가 인증한 `Principal`과 예상 `Integrity`로 업로드를 시작하고 재시도할 때 같은 ID를 사용합니다. 앱 전용 디렉터리 또는 비공개 버킷에 저장합니다. 디스크에서는 `open`, 객체 저장소에서는 `download_url`이 소유권과 검증 완료 상태를 확인합니다. 디스크의 파트 교체와 파일 공개는 이름 변경 한 번으로 일어나므로, 취소되거나 실패한 파트 쓰기는 이전 파트나 끝까지 쓴 새 파트를 남기고 일부만 쓴 파트는 남기지 않습니다. 임시 파일 생성, 이름 변경, 삭제를 포함한 디스크의 파일 시스템 호출은 Tokio 블로킹 풀에서 실행해 느린 디스크나 네트워크 파일 시스템에서도 런타임 작업 스레드를 막지 않습니다. 파일 핸들 닫기와 취소된 쓰기가 남긴 임시 파일 삭제는 예외로, 핸들을 놓거나 작업을 취소한 스레드에서 실행합니다. `bash scripts/test-storage-s3.sh`는 임시 로컬 서버에서 실제 서명 PUT, 파트 교체, 재개, 완료와 다운로드 검사를 실행합니다. [디스크](../crates/orbic-storage/src/disk.rs) · [객체 저장소](../crates/orbic-storage/src/object.rs) · [통합 테스트](../crates/orbic-storage/tests/object.rs)
 
 ## 4. 지연 작업과 분산 스케줄러
 
