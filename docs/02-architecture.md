@@ -70,6 +70,8 @@ orbic/
 
 외부 의존성(포크하지 않음, 2026-11-24): `orbic-auth`의 `sha2` (`=0.11.1`, `MIT OR Apache-2.0`)와 `getrandom` (`=0.4.3`, `MIT OR Apache-2.0`)은 `sqlx-postgres`가 이미 트리에 두는 같은 버전을 씁니다(`getrandom`은 `hyve`의 고정 버전과도 같음).
 
+외부 의존성(포크하지 않음, 2026-12-02, crates.io에서 받은 패키지의 `Cargo.toml`로 라이선스 확인): `orbic-auth`의 `subtle` (`=2.6.1`, `BSD-3-Clause`, 기본 피처 끔)은 보낸 `X-CSRF-Token`과 세션 기록의 CSRF 토큰을 비교하는 데 씁니다. 길이가 다르면 바로 거짓이고, 길이가 같으면 내용과 무관한 시간을 목표로 하는 최선 노력의 비교입니다. Rust와 LLVM에는 상수 시간을 보장하는 수단이 없어서(`std::hint::black_box` 문서) 보장이 아니라 컴파일러 최적화에 대한 방벽입니다. `rustls`가 이미 트리에 두는 같은 버전입니다.
+
 외부 의존성(포크하지 않음, 2026-11-24 `cargo info` 확인): 패밀리 네이티브 런타임 `tokio` (`1.54.1`, `MIT` — `hyve/docs/02-architecture.md` §2.5), 라우터 `matchit`(위 표). 이 목록에 없는 의존성은 `hyperish/docs` `05-development-rules.md` §7의 외부 의존성 규칙에 따라 추가 기록합니다.
 
 
