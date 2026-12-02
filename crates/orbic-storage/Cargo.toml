@@ -16,7 +16,7 @@ hyve.workspace = true
 orbic-core.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 rust-s3 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 
