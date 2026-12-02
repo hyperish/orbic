@@ -23,9 +23,46 @@ fn io(error: std::io::Error) -> HyveError {
     }
 }
 
-fn temporary(dir: &Path) -> HyveResult<(File, TempPath)> {
-    let (file, path) = NamedTempFile::new_in(dir).map_err(io)?.into_parts();
+/// Runs file-system calls that `tokio::fs` does not wrap on Tokio's blocking
+/// pool, as `tokio::fs` runs its own, so a slow disk cannot stall a worker.
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> HyveResult<T> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("background task failed")))
+        .map_err(io)
+}
+
+async fn temporary(dir: PathBuf) -> HyveResult<(File, TempPath)> {
+    let (file, path) = blocking(move || NamedTempFile::new_in(dir))
+        .await?
+        .into_parts();
     Ok((File::from_std(file), path))
+}
+
+/// Closes a staged file, then publishes it with `publish` if `written`
+/// succeeded or removes it if not, both on the blocking pool. A write error
+/// is returned after the removal, so no staged file outlives the call.
+async fn settle(
+    file: File,
+    temp: TempPath,
+    written: HyveResult<()>,
+    publish: impl FnOnce(TempPath) -> std::io::Result<()> + Send + 'static,
+) -> HyveResult<()> {
+    let file = file.into_std().await;
+    let keep = written.is_ok();
+    let settled = blocking(move || {
+        drop(file);
+        if keep {
+            publish(temp)
+        } else {
+            drop(temp);
+            Ok(())
+        }
+    })
+    .await;
+    written.and(settled)
 }
 
 impl DiskStorage {
@@ -65,8 +102,8 @@ impl DiskStorage {
         Ok((dir, meta.authorize(principal)?))
     }
 
-    /// Replaces one numbered part atomically. A cancelled write leaves its
-    /// previous complete version available for a retry.
+    /// Replaces one numbered part atomically. A cancelled or failed write
+    /// leaves the previous part or the complete new one, never a partial part.
     pub async fn put_part(
         &self,
         principal: &Principal,
@@ -83,16 +120,21 @@ impl DiskStorage {
             ));
         }
         let parts = dir.join("parts");
-        let (mut file, temp) = temporary(&parts)?;
-        let mut limited = (&mut input).take(meta.expected.bytes.saturating_add(1));
-        let bytes = tokio::io::copy(&mut limited, &mut file).await.map_err(io)?;
-        if bytes > meta.expected.bytes {
-            return Err(mismatch());
+        let (mut file, temp) = temporary(parts.clone()).await?;
+        let written = async {
+            let mut limited = (&mut input).take(meta.expected.bytes.saturating_add(1));
+            let bytes = tokio::io::copy(&mut limited, &mut file).await.map_err(io)?;
+            if bytes > meta.expected.bytes {
+                return Err(mismatch());
+            }
+            file.sync_all().await.map_err(io)
         }
-        file.sync_all().await.map_err(io)?;
-        drop(file);
-        temp.persist(parts.join(number.to_string()))
-            .map_err(|e| io(e.error))
+        .await;
+        let target = parts.join(number.to_string());
+        settle(file, temp, written, move |temp| {
+            temp.persist(target).map_err(|e| e.error)
+        })
+        .await
     }
 
     /// Joins parts 1 through `count`, verifies the complete file, and makes
@@ -115,39 +157,49 @@ impl DiskStorage {
         }
         let parts = dir.join("parts");
         let built = async {
-            let (mut file, temp) = temporary(&dir)?;
-            let mut verification = Verification::default();
-            let mut buf = vec![0; 64 * 1024];
-            for n in 1..=count {
-                let mut part = File::open(parts.join(n.to_string())).await.map_err(|e| {
-                    if e.kind() == ErrorKind::NotFound {
-                        HyveError::domain("missing_part", format!("missing upload part {n}"))
-                    } else {
-                        io(e)
+            let (mut file, temp) = temporary(dir.clone()).await?;
+            let written = async {
+                let mut verification = Verification::default();
+                let mut buf = vec![0; 64 * 1024];
+                for n in 1..=count {
+                    let mut part = File::open(parts.join(n.to_string())).await.map_err(|e| {
+                        if e.kind() == ErrorKind::NotFound {
+                            HyveError::domain("missing_part", format!("missing upload part {n}"))
+                        } else {
+                            io(e)
+                        }
+                    })?;
+                    loop {
+                        let n = part.read(&mut buf).await.map_err(io)?;
+                        if n == 0 {
+                            break;
+                        }
+                        verification.chunk(&buf[..n], meta.expected.bytes)?;
+                        file.write_all(&buf[..n]).await.map_err(io)?;
                     }
-                })?;
-                loop {
-                    let n = part.read(&mut buf).await.map_err(io)?;
-                    if n == 0 {
-                        break;
-                    }
-                    verification.chunk(&buf[..n], meta.expected.bytes)?;
-                    file.write_all(&buf[..n]).await.map_err(io)?;
                 }
+                verification.finish(meta.expected)?;
+                file.sync_all().await.map_err(io)
             }
-            verification.finish(meta.expected)?;
-            file.sync_all().await.map_err(io)?;
-            drop(file);
-            temp.persist_noclobber(&published).map_err(|e| io(e.error))
+            .await;
+            let (published, parts) = (published.clone(), parts.clone());
+            settle(file, temp, written, move |temp| {
+                temp.persist_noclobber(&published).map_err(|e| e.error)?;
+                // In the same call, so a cancelled completion that has
+                // published still removes its parts.
+                let _ = std::fs::remove_dir_all(parts);
+                Ok(())
+            })
+            .await
         }
         .await;
         // A concurrent completion can commit and remove its parts first.
-        if let Err(error) = built
-            && !fs::try_exists(&published).await.map_err(io)?
-        {
-            return Err(error);
+        if let Err(error) = built {
+            if !fs::try_exists(&published).await.map_err(io)? {
+                return Err(error);
+            }
+            let _ = fs::remove_dir_all(parts).await;
         }
-        let _ = fs::remove_dir_all(parts).await;
         Ok(stored)
     }
 
@@ -155,5 +207,49 @@ impl DiskStorage {
     pub async fn open(&self, principal: &Principal, id: Ulid) -> HyveResult<File> {
         let (dir, _) = self.upload(principal, id).await?;
         File::open(dir.join("file")).await.map_err(io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The publishing rename waits until another task on the same
+    /// current-thread runtime has run, which it cannot do if the rename
+    /// holds the runtime thread.
+    #[tokio::test]
+    async fn publishing_leaves_the_runtime_thread_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, temp) = temporary(dir.path().to_owned()).await.unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let (release, gate) = mpsc::channel();
+        let sibling = tokio::spawn({
+            let entered = entered.clone();
+            async move {
+                while !entered.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                release.send(()).unwrap();
+            }
+        });
+        let target = dir.path().join("published");
+        let published = settle(file, temp, Ok(()), {
+            let target = target.clone();
+            move |temp| {
+                entered.store(true, Ordering::SeqCst);
+                gate.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| std::io::Error::other("runtime thread held"))?;
+                temp.persist(target).map_err(|e| e.error)
+            }
+        })
+        .await;
+        assert!(published.is_ok(), "{published:?}");
+        sibling.await.unwrap();
+        assert!(target.is_file());
     }
 }
