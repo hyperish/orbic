@@ -69,6 +69,35 @@ const SQLITE_ROW_BUFFER: usize = 256;
 
 static MEMORY: AtomicU64 = AtomicU64::new(0);
 
+/// Turns off SQLite's allocation statistics, once, before SQLite starts.
+///
+/// With them on (`SQLITE_DEFAULT_MEMSTATUS=1`, the bundled build's default),
+/// every `sqlite3_malloc` and `sqlite3_free` in the process takes one global
+/// mutex to update the counters. sqlx copies each column of each row on its
+/// connection threads (`sqlite3_value_dup`) and frees the copies on whichever
+/// tokio thread drops the row, so concurrent reads queue on that lock: a
+/// 100-row list served about 9k requests a second on 1 connection and 7.5k
+/// on 64, with most thread time spent waiting on it (49k on 64 without it). orbic reads none of the
+/// statistics (`sqlite3_memory_used`, `sqlite3_status64`, heap limits).
+///
+/// `sqlite3_config` only works before SQLite initializes and must not race
+/// other SQLite calls; every SQLite connection orbic opens comes through here
+/// first. If something else in the process started SQLite earlier the call
+/// is refused (`SQLITE_MISUSE`) and SQLite keeps its default.
+// The one FFI call: sqlx has no safe way to set this.
+#[allow(unsafe_code)]
+fn sqlite_setup() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let off: std::ffi::c_int = 0;
+        // SAFETY: a documented `sqlite3_config` option taking one `int`;
+        // `Once` keeps orbic's own SQLite calls from running alongside it.
+        unsafe {
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MEMSTATUS, off);
+        }
+    });
+}
+
 impl Db {
     /// Connects to `url`: `postgres://...` or `sqlite:...`.
     pub async fn connect(url: &str) -> HyveResult<Db> {
@@ -80,6 +109,7 @@ impl Db {
                     .map_err(driver::error)?,
             )
         } else if url.starts_with("sqlite:") {
+            sqlite_setup();
             let opts: SqliteConnectOptions = url
                 .parse()
                 .map_err(|e| HyveError::internal(format!("invalid SQLite URL `{url}`: {e}")))?;
@@ -122,6 +152,7 @@ impl Db {
 
     /// A fresh, empty SQLite database in memory.
     pub async fn empty_in_memory() -> Db {
+        sqlite_setup();
         let name = format!(
             "file:orbic-memory-{}-{}",
             std::process::id(),
@@ -424,6 +455,37 @@ pub(crate) fn find_workspace(start: &Path) -> Option<std::path::PathBuf> {
         .ancestors()
         .find(|d| d.join("hyve.toml").is_file())
         .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod sqlite_setup_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn sqlite_keeps_no_allocation_statistics() {
+        let db = Db::empty_in_memory().await;
+        db.execute_script("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('a'), ('b');")
+            .await
+            .unwrap();
+        let rows = db
+            .exec()
+            .rows(
+                Text::Static("SELECT x FROM t"),
+                &[],
+                &[Want {
+                    name: "x",
+                    ty: crate::value::SqlType::Text,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        // SAFETY: reads one counter; no arguments, no pointers.
+        let used = unsafe { libsqlite3_sys::sqlite3_memory_used() };
+        // With the statistics on, this reads about 140 KB.
+        assert_eq!(used, 0, "SQLite still counts allocations");
+    }
 }
 
 #[cfg(test)]
