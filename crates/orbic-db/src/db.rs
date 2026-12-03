@@ -76,8 +76,8 @@ static MEMORY: AtomicU64 = AtomicU64::new(0);
 /// mutex to update the counters. sqlx copies each column of each row on its
 /// connection threads (`sqlite3_value_dup`) and frees the copies on whichever
 /// tokio thread drops the row, so concurrent reads queue on that lock: a
-/// 100-row list served about 8k requests a second at 1 and at 64 connections
-/// alike, with most thread time spent waiting on it. orbic reads none of the
+/// 100-row list served about 9k requests a second on 1 connection and 7.5k
+/// on 64, with most thread time spent waiting on it (49k on 64 without it). orbic reads none of the
 /// statistics (`sqlite3_memory_used`, `sqlite3_status64`, heap limits).
 ///
 /// `sqlite3_config` only works before SQLite initializes and must not race
