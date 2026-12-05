@@ -1,13 +1,18 @@
 name: Binaries
 
 # Prebuilt `hyve-orbic` archives, which `hyve dev` downloads instead of
-# compiling orbic-cli. hyve carries each archive's SHA-256 (`prebuilt.rs`,
-# `ARCHIVES`) and refuses anything else, so:
+# compiling orbic-cli (from 0.1.4 on). hyve takes an archive only when the
+# release's SHA256SUMS lists it and SHA256SUMS.sig, the Ed25519 signature of
+# that list, checks out against the public key it carries (`prebuilt.rs`,
+# `HYPERISH_KEYS`; PUBLIC_KEY below). The private key is the secret
+# HYVE_TOOLS_SIGNING_KEY, used only by Attach.
 # - Build (no `attach_run_id`): run on the release PR's head before
-#   publishing. The run's summary gives SHA256SUMS and the rows for hyve's
-#   `ARCHIVES` table.
-# - Attach (`attach_run_id` and `tag`): after tagging, put that run's very
-#   archives (not a rebuild) and its SHA256SUMS on the tag's GitHub release.
+#   publishing, so that attaching after tagging takes a minute. Until the
+#   archives are on the release, that version's `hyve dev` says so and
+#   compiles the tool. The run's summary gives SHA256SUMS.
+# - Attach (`attach_run_id` and `tag`): after tagging, sign that run's
+#   SHA256SUMS and put its very archives (not a rebuild), SHA256SUMS and
+#   SHA256SUMS.sig on the tag's GitHub release.
 #
 # GitHub dispatches a `workflow_dispatch` workflow only when its file is on
 # the default branch (main), so this file lands on main first, in a small PR
@@ -45,6 +50,9 @@ env:
   PROGRAM: hyve-orbic
   # The targets hyve downloads for (`prebuilt::here()` in hyve).
   TARGETS: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc
+  # The public half (raw 32 bytes, hex) of HYVE_TOOLS_SIGNING_KEY, as hyve
+  # carries it in `HYPERISH_KEYS`.
+  PUBLIC_KEY: 8ff7e5818d2b01b5b80601cbdf35499736c8d41974454b9ead55f4a33a6fa308
 
 jobs:
   prepare:
@@ -237,7 +245,7 @@ jobs:
           if-no-files-found: error
 
   checksums:
-    name: SHA256SUMS and hyve's table
+    name: SHA256SUMS
     needs: [prepare, build]
     runs-on: ubuntu-latest
     env:
@@ -274,15 +282,6 @@ jobs:
             echo
             echo '```text'
             cat SHA256SUMS
-            echo '```'
-            echo
-            echo "### Rows for hyve's \`prebuilt.rs\` \`ARCHIVES\`"
-            echo
-            echo '```rust'
-            while read -r sha256 file; do
-              target=${file#"$PACKAGE-$VERSION-"}
-              echo "(\"$PACKAGE\", \"$VERSION\", \"${target%.tar.gz}\", \"$sha256\"),"
-            done < SHA256SUMS
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS
@@ -377,16 +376,48 @@ jobs:
             exit 1
           fi
           sha256sum --strict --check SHA256SUMS
+      # Only here, after the tag is known to hold the archives' source, and
+      # before anything is uploaded: a missing secret, or one whose public
+      # half is not the key hyve carries, uploads nothing. Ed25519
+      # signatures are deterministic, so signing the same SHA256SUMS again
+      # gives the same SHA256SUMS.sig.
+      - name: Sign SHA256SUMS
+        working-directory: dist
+        env:
+          SIGNING_KEY: ${{ secrets.HYVE_TOOLS_SIGNING_KEY }}
+        run: |
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::the secret HYVE_TOOLS_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          if [[ "$public" != "$PUBLIC_KEY" ]]; then
+            echo "::error::HYVE_TOOLS_SIGNING_KEY's public half is $public, not the $PUBLIC_KEY hyve carries"
+            exit 1
+          fi
+          # Pure Ed25519 (RFC 8032) over the list's bytes, as hyve checks it.
+          openssl pkeyutl -sign -inkey "$key" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          if [[ $(wc -c < SHA256SUMS.sig) -ne 64 ]]; then
+            echo "::error::SHA256SUMS.sig is not a 64-byte Ed25519 signature"
+            exit 1
+          fi
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/public-key.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin \
+            -in SHA256SUMS -sigfile SHA256SUMS.sig
       - name: Upload to the release without replacing anything
         working-directory: dist
         run: |
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --title "$TAG" \
-              --notes "Prebuilt \`$PROGRAM\` for \`hyve dev\`; checksums in SHA256SUMS."
+              --notes "Prebuilt \`$PROGRAM\` for \`hyve dev\`; checksums in SHA256SUMS, signed with the hyperish release key (Ed25519) in SHA256SUMS.sig."
           fi
           existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
           mkdir -p "$RUNNER_TEMP/existing"
-          for file in $(awk '{ print $2 }' SHA256SUMS) SHA256SUMS; do
+          # The signature last: once it is there, so is everything it covers.
+          for file in $(awk '{ print $2 }' SHA256SUMS) SHA256SUMS SHA256SUMS.sig; do
             if grep -qxF "$file" <<< "$existing"; then
               gh release download "$TAG" --pattern "$file" --dir "$RUNNER_TEMP/existing"
               if ! cmp -s "$file" "$RUNNER_TEMP/existing/$file"; then
