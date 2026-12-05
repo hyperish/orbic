@@ -19,6 +19,9 @@
 //! [package.metadata.orbic.server]
 //! bin = "my-server"          # default: the package's only binary
 //! features = ["server"]      # optional
+//! default-features = false   # optional, default true: builds with
+//!                            # `--no-default-features`, so a full-stack
+//!                            # package's default `ui` (serge) stays out
 //! ```
 
 use std::io::Read;
@@ -38,6 +41,9 @@ pub(crate) struct Server {
     pub(crate) bin: String,
     pub(crate) cache_features: Vec<String>,
     pub(crate) features: Vec<String>,
+    /// `default-features` (Cargo's spelling): false builds the server
+    /// without the package's default features.
+    pub(crate) default_features: bool,
 }
 
 /// What `dev` needs from `cargo metadata`.
@@ -158,11 +164,28 @@ pub(crate) fn parse(meta: &Value) -> Result<Workspace, String> {
             }
             None => Vec::new(),
         };
+        // Cargo's spelling, though `cache_features` beside it has an
+        // underscore: the underscore one would be ignored, so it is an error.
+        if declared.get("default_features").is_some() {
+            return Err(format!(
+                "`{name}` declares `default_features`; the key is `default-features`"
+            ));
+        }
+        let default_features = match declared.get("default-features") {
+            Some(Value::Bool(on)) => *on,
+            Some(_) => {
+                return Err(format!(
+                    "default-features for `{name}` must be true or false"
+                ));
+            }
+            None => true,
+        };
         servers.push(Server {
             package: name,
             cache_features,
             bin,
             features,
+            default_features,
         });
     }
     Ok(Workspace {
@@ -354,20 +377,35 @@ fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// `cargo build` of the server (its errors go to the terminal).
-fn build(ws: &Workspace, s: &Server, shared_cache: bool) -> bool {
-    let mut cmd = Command::new(cargo());
-    cmd.args(["build", "-p", &s.package, "--bin", &s.bin])
-        .current_dir(&ws.root)
-        .stdin(Stdio::null());
+/// The `cargo` arguments that build the server: its features, the cache
+/// features with a shared cache, and none of the package's default
+/// features when it declares `default-features = false`.
+fn build_args(s: &Server, shared_cache: bool) -> Vec<String> {
+    let mut args: Vec<String> = ["build", "-p", &s.package, "--bin", &s.bin]
+        .map(str::to_owned)
+        .into();
+    if !s.default_features {
+        args.push("--no-default-features".into());
+    }
     let mut features = s.features.clone();
     if shared_cache {
         features.extend_from_slice(&s.cache_features);
     }
     if !features.is_empty() {
-        cmd.arg("--features").arg(features.join(","));
+        args.push("--features".into());
+        args.push(features.join(","));
     }
-    cmd.status().is_ok_and(|st| st.success())
+    args
+}
+
+/// `cargo build` of the server (its errors go to the terminal).
+fn build(ws: &Workspace, s: &Server, shared_cache: bool) -> bool {
+    Command::new(cargo())
+        .args(build_args(s, shared_cache))
+        .current_dir(&ws.root)
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
 }
 
 /// The running servers; `stopping` once the lifeline closed.
@@ -553,7 +591,7 @@ mod tests {
     #[test]
     fn servers_come_from_package_metadata() {
         let ws = parse(&meta(
-            r#"{"orbic":{"server":{"bin":"api","features":["server"],"cache_features":["cache-redis","orbic/cache-redis"]}}}"#,
+            r#"{"orbic":{"server":{"bin":"api","features":["server"],"cache_features":["cache-redis","orbic/cache-redis"],"default-features":false}}}"#,
             &["app", "api"],
         ))
         .unwrap();
@@ -569,11 +607,20 @@ mod tests {
                 package: "app".into(),
                 bin: "api".into(),
                 features: vec!["server".into()],
+                default_features: false,
             }]
         );
-        // The only binary, or the one named after the package.
+        // The only binary, or the one named after the package; the
+        // package's default features unless it says otherwise.
         let ws = parse(&meta(r#"{"orbic":{"server":{}}}"#, &["srv"])).unwrap();
         assert_eq!(ws.servers[0].bin, "srv");
+        assert!(ws.servers[0].default_features);
+        let ws = parse(&meta(
+            r#"{"orbic":{"server":{"default-features":true}}}"#,
+            &["srv"],
+        ))
+        .unwrap();
+        assert!(ws.servers[0].default_features);
         let ws = parse(&meta(r#"{"orbic":{"server":{}}}"#, &["app", "x"])).unwrap();
         assert_eq!(ws.servers[0].bin, "app");
         // None declared.
@@ -616,5 +663,59 @@ mod tests {
         assert!(e.contains("must be a table"), "{e}");
         let e = parse(&meta(r#"{"orbic":{"server":{}}}"#, &["a", "b"])).unwrap_err();
         assert!(e.contains("several binaries"), "{e}");
+        let e = parse(&meta(
+            r#"{"orbic":{"server":{"default-features":"no"}}}"#,
+            &["app"],
+        ))
+        .unwrap_err();
+        assert!(e.contains("default-features") && e.contains("`app`"), "{e}");
+        let e = parse(&meta(
+            r#"{"orbic":{"server":{"default_features":false}}}"#,
+            &["app"],
+        ))
+        .unwrap_err();
+        assert!(e.contains("the key is `default-features`"), "{e}");
+    }
+
+    #[test]
+    fn the_build_leaves_default_features_out_only_when_declared() {
+        let mut s = Server {
+            package: "app".into(),
+            bin: "api".into(),
+            cache_features: vec!["cache-redis".into()],
+            features: vec!["server".into()],
+            default_features: true,
+        };
+        assert_eq!(
+            build_args(&s, false),
+            ["build", "-p", "app", "--bin", "api", "--features", "server"]
+        );
+        // Without the defaults, the declared and cache features still go in.
+        s.default_features = false;
+        assert_eq!(
+            build_args(&s, true),
+            [
+                "build",
+                "-p",
+                "app",
+                "--bin",
+                "api",
+                "--no-default-features",
+                "--features",
+                "server,cache-redis"
+            ]
+        );
+        s.features.clear();
+        assert_eq!(
+            build_args(&s, false),
+            [
+                "build",
+                "-p",
+                "app",
+                "--bin",
+                "api",
+                "--no-default-features"
+            ]
+        );
     }
 }
