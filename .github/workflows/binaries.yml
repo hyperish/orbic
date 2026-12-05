@@ -5,7 +5,8 @@ name: Binaries
 # release's SHA256SUMS lists it and SHA256SUMS.sig, the Ed25519 signature of
 # that list, checks out against the public key it carries (`prebuilt.rs`,
 # `HYPERISH_KEYS`; PUBLIC_KEY below). The private key is the secret
-# HYVE_TOOLS_SIGNING_KEY, used only by Attach.
+# HYVE_TOOLS_SIGNING_KEY of the environment `release`, which only `main`
+# may use: only Attach asks for it, and it runs from main.
 # - Build (no `attach_run_id`): run on the release PR's head before
 #   publishing, so that attaching after tagging takes a minute. Until the
 #   archives are on the release, that version's `hyve dev` says so and
@@ -36,7 +37,7 @@ on:
         default: ""
         type: string
       tag:
-        description: "Attach: the release tag, e.g. v0.1.3"
+        description: "Attach: the release tag, e.g. v0.1.4"
         required: false
         default: ""
         type: string
@@ -52,7 +53,7 @@ env:
   TARGETS: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc
   # The public half (raw 32 bytes, hex) of HYVE_TOOLS_SIGNING_KEY, as hyve
   # carries it in `HYPERISH_KEYS`.
-  PUBLIC_KEY: 8ff7e5818d2b01b5b80601cbdf35499736c8d41974454b9ead55f4a33a6fa308
+  PUBLIC_KEY: 251e301bb1393894fb77a052007d4b7a3523362787385963934831f7bc9326a5
 
 jobs:
   prepare:
@@ -295,6 +296,9 @@ jobs:
     name: Attach a build run's archives to the release
     if: inputs.attach_run_id != ''
     runs-on: ubuntu-latest
+    # Holds HYVE_TOOLS_SIGNING_KEY; GitHub runs this job only from main, so
+    # a workflow on another branch never gets the key.
+    environment: release
     permissions:
       contents: write
       # Downloading another run's artifacts.
@@ -316,7 +320,7 @@ jobs:
             exit 1
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::tag must be v<version>, like v0.1.3"
+            echo "::error::tag must be v<version>, like v0.1.4"
             exit 1
           fi
           run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
