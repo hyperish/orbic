@@ -149,6 +149,14 @@ jobs:
         shell: bash
         working-directory: orbic
     steps:
+      # Windows runners check out text files with CRLF (core.autocrlf), so
+      # the archive would ship LICENSE in CRLF and the program embed CRLF
+      # copies of any file it includes with `include_str!` (serge-cli's
+      # widget templates), unlike a `cargo install` from crates.io.
+      # actions/checkout keeps this global setting.
+      - name: Keep line endings as committed
+        working-directory: .
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           path: orbic
@@ -174,12 +182,17 @@ jobs:
       # for `aarch64-linux-musl-gcc`, which musl-tools may not provide, so
       # both musl targets name musl-gcc. Rust links musl statically by
       # default. On Windows the C runtime is linked in too, so the program
-      # runs without the Visual C++ Redistributable.
+      # runs without the Visual C++ Redistributable. On macOS and Linux,
+      # symbols are stripped: they were 16-25% of the program. A panic
+      # still names its file and line; only a backtrace loses the function
+      # names. MSVC keeps symbols in a PDB, which is not shipped, so the
+      # setting changes nothing on Windows.
       - name: Build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_PROFILE_RELEASE_STRIP: symbols
         run: cargo build --release --locked -p "$PACKAGE" --target "$TARGET"
       - name: Package
         run: |
@@ -190,7 +203,8 @@ jobs:
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) "$python" - \
             "$PACKAGE-$VERSION-$TARGET" "target/$TARGET/release/$PROGRAM$exe" "$PROGRAM$exe" LICENSE dist <<'EOF'
           # Owner, group, modes and times are fixed; tar and gzip headers
-          # carry nothing of the machine.
+          # carry nothing of the machine. The gzip level is given, since
+          # Pythons differ in their default.
           import gzip, io, os, sys, tarfile
           folder, program, name, license, out = sys.argv[1:]
           mtime = int(os.environ["SOURCE_DATE_EPOCH"])
@@ -206,7 +220,7 @@ jobs:
                       data = f.read()
                   tar.addfile(entry(f"{folder}/{dest}", mode, len(data)), io.BytesIO(data))
           with open(os.path.join(out, f"{folder}.tar.gz"), "wb") as f:
-              with gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=mtime) as gz:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=mtime, compresslevel=9) as gz:
                   gz.write(tar_bytes.getvalue())
           EOF
       # Unpacked with the system's own tar, as hyve does, and run outside any
