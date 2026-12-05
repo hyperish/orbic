@@ -14,6 +14,10 @@ name: Binaries
 # - Attach (`attach_run_id` and `tag`): after tagging, sign that run's
 #   SHA256SUMS and put its very archives (not a rebuild), SHA256SUMS and
 #   SHA256SUMS.sig on the tag's GitHub release.
+# - Key check (`check_key`): only check that the environment's secret is the
+#   key hyve carries, signing nothing for the release. Run it from main
+#   before publishing a release: Attach is the next to read the secret, and
+#   by then hyve is out.
 #
 # GitHub dispatches a `workflow_dispatch` workflow only when its file is on
 # the default branch (main), so this file lands on main first, in a small PR
@@ -23,6 +27,7 @@ name: Binaries
 # first); Attach takes only this file from it and checks out the tag:
 #   gh workflow run binaries.yml --ref <release PR branch>
 #   gh workflow run binaries.yml --ref main -f attach_run_id=<run ID> -f tag=v<version>
+#   gh workflow run binaries.yml --ref main -f check_key=true
 #
 # Each archive is `<package>-<version>-<target>.tar.gz` (gzip tar on every
 # target, Windows included: hyve unpacks with `tar -xzf`) holding one folder
@@ -41,6 +46,11 @@ on:
         required: false
         default: ""
         type: string
+      check_key:
+        description: "Only check the signing key against PUBLIC_KEY (from main)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -58,7 +68,7 @@ env:
 jobs:
   prepare:
     name: Sibling revisions and version
-    if: inputs.attach_run_id == ''
+    if: inputs.attach_run_id == '' && !inputs.check_key
     runs-on: ubuntu-latest
     outputs:
       hyve_ref: ${{ steps.siblings.outputs.hyve }}
@@ -292,9 +302,48 @@ jobs:
           path: dist/SHA256SUMS
           if-no-files-found: error
 
+  key:
+    name: Check the signing key
+    if: inputs.check_key
+    runs-on: ubuntu-latest
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The same derivation as Attach's signing step, and a signature made
+      # and verified with it, so a key that would fail there fails here.
+      - name: Compare the secret's public half with PUBLIC_KEY
+        env:
+          SIGNING_KEY: ${{ secrets.HYVE_TOOLS_SIGNING_KEY }}
+          ATTACH_RUN_ID: ${{ inputs.attach_run_id }}
+        run: |
+          if [[ -n "$ATTACH_RUN_ID" ]]; then
+            echo "::error::check_key checks the key only; leave attach_run_id empty"
+            exit 1
+          fi
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::the secret HYVE_TOOLS_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          if [[ "$public" != "$PUBLIC_KEY" ]]; then
+            echo "::error::HYVE_TOOLS_SIGNING_KEY's public half is $public, not the $PUBLIC_KEY hyve carries"
+            exit 1
+          fi
+          printf 'hyperish key check\n' > "$RUNNER_TEMP/message"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in "$RUNNER_TEMP/message" -out "$RUNNER_TEMP/message.sig"
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/public-key.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin \
+            -in "$RUNNER_TEMP/message" -sigfile "$RUNNER_TEMP/message.sig"
+          echo "HYVE_TOOLS_SIGNING_KEY is the key hyve carries ($PUBLIC_KEY)"
+
   attach:
     name: Attach a build run's archives to the release
-    if: inputs.attach_run_id != ''
+    if: inputs.attach_run_id != '' && !inputs.check_key
     runs-on: ubuntu-latest
     # Holds HYVE_TOOLS_SIGNING_KEY; GitHub runs this job only from main, so
     # a workflow on another branch never gets the key.
