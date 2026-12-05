@@ -149,10 +149,11 @@ jobs:
         shell: bash
         working-directory: orbic
     steps:
-      # Windows runners check out text files with CRLF (core.autocrlf). The
-      # program would then embed CRLF copies of the files it includes with
-      # `include_str!` and ship LICENSE in CRLF, unlike a `cargo install`
-      # from crates.io. actions/checkout keeps this global setting.
+      # Windows runners check out text files with CRLF (core.autocrlf), so
+      # the archive would ship LICENSE in CRLF and the program embed CRLF
+      # copies of any file it includes with `include_str!` (serge-cli's
+      # widget templates), unlike a `cargo install` from crates.io.
+      # actions/checkout keeps this global setting.
       - name: Keep line endings as committed
         working-directory: .
         run: git config --global core.autocrlf false
@@ -181,9 +182,11 @@ jobs:
       # for `aarch64-linux-musl-gcc`, which musl-tools may not provide, so
       # both musl targets name musl-gcc. Rust links musl statically by
       # default. On Windows the C runtime is linked in too, so the program
-      # runs without the Visual C++ Redistributable. Symbols are stripped:
-      # they were 16-25% of the program. A panic still names its file and
-      # line; only a backtrace loses the function names.
+      # runs without the Visual C++ Redistributable. On macOS and Linux,
+      # symbols are stripped: they were 16-25% of the program. A panic
+      # still names its file and line; only a backtrace loses the function
+      # names. MSVC keeps symbols in a PDB, which is not shipped, so the
+      # setting changes nothing on Windows.
       - name: Build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
