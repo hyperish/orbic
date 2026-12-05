@@ -2,7 +2,9 @@
 //! `dev` only when a server is declared; the server starts, restarts on
 //! a source change with the old process gone, is left alone when its
 //! binary did not change, is reported when it exits on its own, and is
-//! stopped with the tool when the `hyve` lifeline (stdin) closes.
+//! stopped with the tool when the `hyve` lifeline (stdin) closes. A server
+//! declared with `default-features = false` builds without the package's
+//! default features.
 #![cfg(unix)]
 #![allow(missing_docs)]
 
@@ -247,6 +249,29 @@ impl DevSession {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// A full-stack package's default `ui` feature brings serge, which its
+/// server leaves out with `default-features = false`. Here the default
+/// feature does not compile, so the server starts only if it is left out,
+/// while the declared `server` feature stays in.
+#[test]
+fn a_server_declared_without_default_features_builds_without_them() {
+    let dir = workspace(true);
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"srv\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = [\"ui\"]\nui = []\nserver = []\n\n[package.metadata.orbic.server]\nbin = \"srv\"\nfeatures = [\"server\"]\ndefault-features = false\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "#[cfg(feature = \"ui\")]\ncompile_error!(\"the default `ui` feature reached the server build\");\n#[cfg(not(feature = \"server\"))]\ncompile_error!(\"the declared `server` feature is missing\");\n\nfn main() {\n    println!(\"srv up 1 {} \", std::process::id());\n    loop { std::thread::sleep(std::time::Duration::from_secs(1)); }\n}\n",
+    )
+    .unwrap();
+    let session = DevSession::start(&dir, &[]);
+    session.up(1);
+    session.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A server that prints its version, pid and `HYPERISH_ORBIC_DATABASE_URL`,
