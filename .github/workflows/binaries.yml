@@ -1,0 +1,498 @@
+name: Binaries
+
+# Prebuilt `hyve-orbic` archives, which `hyve dev` downloads instead of
+# compiling orbic-cli (from 0.1.4 on). hyve takes an archive only when the
+# release's SHA256SUMS lists it and SHA256SUMS.sig, the Ed25519 signature of
+# that list, checks out against the public key it carries (`prebuilt.rs`,
+# `HYPERISH_KEYS`; PUBLIC_KEY below). The private key is the secret
+# HYVE_TOOLS_SIGNING_KEY of the environment `release`, which only `main`
+# may use: only Attach asks for it, and it runs from main.
+# - Build (no `attach_run_id`): run on the release PR's head before
+#   publishing, so that attaching after tagging takes a minute. Until the
+#   archives are on the release, that version's `hyve dev` says so and
+#   compiles the tool. The run's summary gives SHA256SUMS.
+# - Attach (`attach_run_id` and `tag`): after tagging, sign that run's
+#   SHA256SUMS and put its very archives (not a rebuild), SHA256SUMS and
+#   SHA256SUMS.sig on the tag's GitHub release.
+# - Key check (`check_key`): only check that the environment's secret is the
+#   key hyve carries, signing nothing for the release. Run it from main
+#   before publishing a release: Attach is the next to read the secret, and
+#   by then hyve is out.
+#
+# GitHub dispatches a `workflow_dispatch` workflow only when its file is on
+# the default branch (main), so this file lands on main first, in a small PR
+# of its own before the release PRs. A Build run then takes this file and
+# the source from the ref it is dispatched on, so that ref must carry the
+# file too (a release branch cut before the small PR merges main into it
+# first); Attach takes only this file from it and checks out the tag:
+#   gh workflow run binaries.yml --ref <release PR branch>
+#   gh workflow run binaries.yml --ref main -f attach_run_id=<run ID> -f tag=v<version>
+#   gh workflow run binaries.yml --ref main -f check_key=true
+#
+# Each archive is `<package>-<version>-<target>.tar.gz` (gzip tar on every
+# target, Windows included: hyve unpacks with `tar -xzf`) holding one folder
+# `<package>-<version>-<target>/` with the program and LICENSE.
+
+on:
+  workflow_dispatch:
+    inputs:
+      attach_run_id:
+        description: "Attach: the ID of a build run of this workflow (empty builds)"
+        required: false
+        default: ""
+        type: string
+      tag:
+        description: "Attach: the release tag, e.g. v0.1.4"
+        required: false
+        default: ""
+        type: string
+      check_key:
+        description: "Only check the signing key against PUBLIC_KEY (from main)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGE: orbic-cli
+  PROGRAM: hyve-orbic
+  # The targets hyve downloads for (`prebuilt::here()` in hyve).
+  TARGETS: aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc
+  # The public half (raw 32 bytes, hex) of HYVE_TOOLS_SIGNING_KEY, as hyve
+  # carries it in `HYPERISH_KEYS`.
+  PUBLIC_KEY: 251e301bb1393894fb77a052007d4b7a3523362787385963934831f7bc9326a5
+
+jobs:
+  prepare:
+    name: Sibling revisions and version
+    if: inputs.attach_run_id == '' && !inputs.check_key
+    runs-on: ubuntu-latest
+    outputs:
+      hyve_ref: ${{ steps.siblings.outputs.hyve }}
+      serge_ref: ${{ steps.siblings.outputs.serge }}
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: orbic
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: orbic
+      # The sibling revisions CI tests this commit with.
+      - name: Read the sibling revisions from ci.yml
+        id: siblings
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ -n "$TAG" ]]; then
+            echo "::error::tag is only for attaching; give attach_run_id too"
+            exit 1
+          fi
+          for sibling in hyve:HYVE_REF serge:SERGE_REF; do
+            ref=$(sed -n "s/^  ${sibling#*:}: *\([0-9a-f]\{40\}\) *$/\1/p" .github/workflows/ci.yml)
+            if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::no ${sibling#*:} commit in ci.yml"
+              exit 1
+            fi
+            echo "${sibling%%:*}=$ref" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/checkout@v4
+        with:
+          repository: hyperish/hyve
+          ref: ${{ steps.siblings.outputs.hyve }}
+          path: hyve
+      - uses: actions/checkout@v4
+        with:
+          repository: hyperish/serge
+          ref: ${{ steps.siblings.outputs.serge }}
+          path: serge
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the version from cargo metadata
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r --arg p "$PACKAGE" '.packages[] | select(.name == $p) | .version')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::no version for $PACKAGE in cargo metadata"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          # Intel, so the program is run where it was built.
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: orbic
+    steps:
+      # Windows runners check out text files with CRLF (core.autocrlf), so
+      # the archive would ship LICENSE in CRLF and the program embed CRLF
+      # copies of any file it includes with `include_str!` (serge-cli's
+      # widget templates), unlike a `cargo install` from crates.io.
+      # actions/checkout keeps this global setting.
+      - name: Keep line endings as committed
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: orbic
+      - uses: actions/checkout@v4
+        with:
+          repository: hyperish/hyve
+          ref: ${{ needs.prepare.outputs.hyve_ref }}
+          path: hyve
+      - uses: actions/checkout@v4
+        with:
+          repository: hyperish/serge
+          ref: ${{ needs.prepare.outputs.serge_ref }}
+          path: serge
+      # No build cache: published programs are built from clean sources.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-gcc
+        if: endsWith(matrix.target, '-linux-musl')
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends musl-tools
+      # orbic-cli compiles SQLite's C source (libsqlite3-sys, bundled) with
+      # cc-rs; serge-cli has no C. For aarch64 musl, cc-rs (1.11) looks only
+      # for `aarch64-linux-musl-gcc`, which musl-tools may not provide, so
+      # both musl targets name musl-gcc. Rust links musl statically by
+      # default. On Windows the C runtime is linked in too, so the program
+      # runs without the Visual C++ Redistributable. On macOS and Linux,
+      # symbols are stripped: they were 16-25% of the program. A panic
+      # still names its file and line; only a backtrace loses the function
+      # names. MSVC keeps symbols in a PDB, which is not shipped, so the
+      # setting changes nothing on Windows.
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --release --locked -p "$PACKAGE" --target "$TARGET"
+      - name: Package
+        run: |
+          exe=""
+          if [[ "$TARGET" == *-windows-* ]]; then exe=.exe; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; else python=python3; fi
+          mkdir -p dist
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) "$python" - \
+            "$PACKAGE-$VERSION-$TARGET" "target/$TARGET/release/$PROGRAM$exe" "$PROGRAM$exe" LICENSE dist <<'EOF'
+          # Owner, group, modes and times are fixed; tar and gzip headers
+          # carry nothing of the machine. The gzip level is given, since
+          # Pythons differ in their default.
+          import gzip, io, os, sys, tarfile
+          folder, program, name, license, out = sys.argv[1:]
+          mtime = int(os.environ["SOURCE_DATE_EPOCH"])
+          def entry(path, mode, size=0, kind=tarfile.REGTYPE):
+              info = tarfile.TarInfo(path)
+              info.mode, info.size, info.type, info.mtime = mode, size, kind, mtime
+              return info
+          tar_bytes = io.BytesIO()
+          with tarfile.open(fileobj=tar_bytes, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+              tar.addfile(entry(folder, 0o755, kind=tarfile.DIRTYPE))
+              for source, dest, mode in [(program, name, 0o755), (license, "LICENSE", 0o644)]:
+                  with open(source, "rb") as f:
+                      data = f.read()
+                  tar.addfile(entry(f"{folder}/{dest}", mode, len(data)), io.BytesIO(data))
+          with open(os.path.join(out, f"{folder}.tar.gz"), "wb") as f:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=f, mtime=mtime, compresslevel=9) as gz:
+                  gz.write(tar_bytes.getvalue())
+          EOF
+      # Unpacked with the system's own tar, as hyve does, and run outside any
+      # workspace, as a new user's first `hyve dev` does.
+      - name: Smoke-test the archive
+        run: |
+          exe=""
+          if [[ "$TARGET" == *-windows-* ]]; then exe=.exe; fi
+          tar=tar
+          if [[ "$RUNNER_OS" == Windows ]]; then tar=/c/Windows/System32/tar.exe; fi
+          folder="$PACKAGE-$VERSION-$TARGET"
+          empty=$(mktemp -d)
+          cp "dist/$folder.tar.gz" "$empty/"
+          cd "$empty"
+          "$tar" -xzf "$folder.tar.gz"
+          rm "$folder.tar.gz"
+          if [[ "$(find . -mindepth 1 -maxdepth 1)" != "./$folder" || ! -f "$folder/$PROGRAM$exe" \
+            || ! -f "$folder/LICENSE" || $(find "$folder" -mindepth 1 | wc -l) -ne 2 ]]; then
+            echo "::error::the archive holds: $(find . | tr '\n' ' ')"
+            exit 1
+          fi
+          program="$PWD/$folder/$PROGRAM$exe"
+          got=$("$program" --version)
+          if [[ "$got" != "$PROGRAM $VERSION" ]]; then
+            echo "::error::--version printed: $got"
+            exit 1
+          fi
+          stages=$("$program" stages)
+          if [[ "${stages%%$'\n'*}" != "$VERSION" ]]; then
+            echo "::error::stages printed: $stages"
+            exit 1
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            linked=$(file -b "$program")
+            echo "$linked"
+            static='(statically|static-pie) linked'
+            if [[ ! "$linked" =~ $static ]]; then
+              echo "::error::not statically linked"
+              exit 1
+            fi
+          fi
+          echo "$got runs on $RUNNER_OS $RUNNER_ARCH"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ matrix.target }}
+          path: orbic/dist/${{ env.PACKAGE }}-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  checksums:
+    name: SHA256SUMS
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      HYVE_REF: ${{ needs.prepare.outputs.hyve_ref }}
+      SERGE_REF: ${{ needs.prepare.outputs.serge_ref }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: dist
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS and the summary
+        run: |
+          archives=()
+          for target in $TARGETS; do archives+=("$PACKAGE-$VERSION-$target.tar.gz"); done
+          present=$(find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | sort)
+          if [[ "$present" != "$(printf '%s\n' "${archives[@]}" | sort)" ]]; then
+            echo "::error::expected the five archives, found: $present"
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS
+          {
+            echo "## $PACKAGE $VERSION"
+            echo
+            echo "Built from \`$GITHUB_SHA\` with the siblings at hyve \`$HYVE_REF\` and serge \`$SERGE_REF\` (ci.yml's)."
+            echo "Attach these very archives after tagging: run this workflow with \`attach_run_id: $GITHUB_RUN_ID\` and \`tag: v$VERSION\`."
+            echo
+            echo "### SHA256SUMS"
+            echo
+            echo '```text'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  key:
+    name: Check the signing key
+    if: inputs.check_key
+    runs-on: ubuntu-latest
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The same derivation as Attach's signing step, and a signature made
+      # and verified with it, so a key that would fail there fails here.
+      - name: Compare the secret's public half with PUBLIC_KEY
+        env:
+          SIGNING_KEY: ${{ secrets.HYVE_TOOLS_SIGNING_KEY }}
+          ATTACH_RUN_ID: ${{ inputs.attach_run_id }}
+        run: |
+          if [[ -n "$ATTACH_RUN_ID" ]]; then
+            echo "::error::check_key checks the key only; leave attach_run_id empty"
+            exit 1
+          fi
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::the secret HYVE_TOOLS_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          if [[ "$public" != "$PUBLIC_KEY" ]]; then
+            echo "::error::HYVE_TOOLS_SIGNING_KEY's public half is $public, not the $PUBLIC_KEY hyve carries"
+            exit 1
+          fi
+          printf 'hyperish key check\n' > "$RUNNER_TEMP/message"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in "$RUNNER_TEMP/message" -out "$RUNNER_TEMP/message.sig"
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/public-key.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin \
+            -in "$RUNNER_TEMP/message" -sigfile "$RUNNER_TEMP/message.sig"
+          echo "HYVE_TOOLS_SIGNING_KEY is the key hyve carries ($PUBLIC_KEY)"
+
+  attach:
+    name: Attach a build run's archives to the release
+    if: inputs.attach_run_id != '' && !inputs.check_key
+    runs-on: ubuntu-latest
+    # Holds HYVE_TOOLS_SIGNING_KEY; GitHub runs this job only from main, so
+    # a workflow on another branch never gets the key.
+    environment: release
+    permissions:
+      contents: write
+      # Downloading another run's artifacts.
+      actions: read
+    env:
+      RUN_ID: ${{ inputs.attach_run_id }}
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the inputs and the build run
+        id: run
+        run: |
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::attach_run_id must be a run ID"
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must be v<version>, like v0.1.4"
+            exit 1
+          fi
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          path=$(jq -r .path <<< "$run")
+          conclusion=$(jq -r .conclusion <<< "$run")
+          if [[ "$path" != .github/workflows/binaries.yml || "$conclusion" != success ]]; then
+            echo "::error::run $RUN_ID is $path ($conclusion), not a successful build of this workflow"
+            exit 1
+          fi
+          echo "head_sha=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          path: source
+      # The archives were built from the release PR's head; the tag must
+      # hold that same source (workflow files aside).
+      - name: Check that the tag holds the source the archives were built from
+        working-directory: source
+        env:
+          HEAD_SHA: ${{ steps.run.outputs.head_sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$HEAD_SHA" HEAD; then
+            echo "::error::$TAG does not contain $HEAD_SHA, which the archives were built from"
+            exit 1
+          fi
+          if ! git diff --quiet "$HEAD_SHA" HEAD -- . ':(exclude).github'; then
+            echo "::error::the source changed between $HEAD_SHA and $TAG:"
+            git diff --stat "$HEAD_SHA" HEAD -- . ':(exclude).github'
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*
+          merge-multiple: true
+          path: dist
+          run-id: ${{ inputs.attach_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the archives against SHA256SUMS
+        working-directory: dist
+        run: |
+          version=${TAG#v}
+          archives=()
+          for target in $TARGETS; do archives+=("$PACKAGE-$version-$target.tar.gz"); done
+          want=$(printf '%s\n' "${archives[@]}" | sort)
+          present=$(find . -mindepth 1 -maxdepth 1 ! -name SHA256SUMS | sed 's|^\./||' | sort)
+          if [[ "$present" != "$want" ]]; then
+            echo "::error::the run's archives are not the five of $PACKAGE $version: $present"
+            exit 1
+          fi
+          if grep -Evq '^[0-9a-f]{64}  [^ ]+$' SHA256SUMS; then
+            echo "::error::SHA256SUMS has a malformed line"
+            exit 1
+          fi
+          if [[ "$(awk '{ print $2 }' SHA256SUMS | sort)" != "$want" ]]; then
+            echo "::error::SHA256SUMS does not list exactly the five archives"
+            exit 1
+          fi
+          sha256sum --strict --check SHA256SUMS
+      # Only here, after the tag is known to hold the archives' source, and
+      # before anything is uploaded: a missing secret, or one whose public
+      # half is not the key hyve carries, uploads nothing. Ed25519
+      # signatures are deterministic, so signing the same SHA256SUMS again
+      # gives the same SHA256SUMS.sig.
+      - name: Sign SHA256SUMS
+        working-directory: dist
+        env:
+          SIGNING_KEY: ${{ secrets.HYVE_TOOLS_SIGNING_KEY }}
+        run: |
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::the secret HYVE_TOOLS_SIGNING_KEY is not set"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
+          if [[ "$public" != "$PUBLIC_KEY" ]]; then
+            echo "::error::HYVE_TOOLS_SIGNING_KEY's public half is $public, not the $PUBLIC_KEY hyve carries"
+            exit 1
+          fi
+          # Pure Ed25519 (RFC 8032) over the list's bytes, as hyve checks it.
+          openssl pkeyutl -sign -inkey "$key" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          if [[ $(wc -c < SHA256SUMS.sig) -ne 64 ]]; then
+            echo "::error::SHA256SUMS.sig is not a 64-byte Ed25519 signature"
+            exit 1
+          fi
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/public-key.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public-key.pem" -rawin \
+            -in SHA256SUMS -sigfile SHA256SUMS.sig
+      - name: Upload to the release without replacing anything
+        working-directory: dist
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" \
+              --notes "Prebuilt \`$PROGRAM\` for \`hyve dev\`; checksums in SHA256SUMS, signed with the hyperish release key (Ed25519) in SHA256SUMS.sig."
+          fi
+          existing=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          mkdir -p "$RUNNER_TEMP/existing"
+          # The signature last: once it is there, so is everything it covers.
+          for file in $(awk '{ print $2 }' SHA256SUMS) SHA256SUMS SHA256SUMS.sig; do
+            if grep -qxF "$file" <<< "$existing"; then
+              gh release download "$TAG" --pattern "$file" --dir "$RUNNER_TEMP/existing"
+              if ! cmp -s "$file" "$RUNNER_TEMP/existing/$file"; then
+                echo "::error::$TAG already has a different $file"
+                exit 1
+              fi
+              echo "$file is already on $TAG"
+            else
+              gh release upload "$TAG" "$file"
+            fi
+          done
