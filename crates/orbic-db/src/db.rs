@@ -92,7 +92,7 @@ static MEMORY: AtomicU64 = AtomicU64::new(0);
 /// starting SQLite on another thread at the same moment. In the bundled build
 /// the only effect of that race is miscounted statistics and heap-limit
 /// counters: both branches of SQLite's malloc, realloc and free call the same
-/// `xMalloc` and `xFree`.
+/// `xMalloc`, `xRealloc` and `xFree`.
 // The one FFI call: sqlx has no safe way to set this.
 #[allow(unsafe_code)]
 fn sqlite_setup() {
@@ -104,7 +104,8 @@ fn sqlite_setup() {
         // It does not exclude another library starting SQLite on another
         // thread at the same moment. In the bundled build that race only
         // miscounts the statistics and heap-limit counters: both branches
-        // call the same `xMalloc` and `xFree`, so memory is not at risk.
+        // call the same `xMalloc`, `xRealloc` and `xFree`, so memory is not
+        // at risk.
         unsafe {
             libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MEMSTATUS, off);
         }
