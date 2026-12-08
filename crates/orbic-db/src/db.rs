@@ -69,8 +69,55 @@ const SQLITE_ROW_BUFFER: usize = 256;
 
 static MEMORY: AtomicU64 = AtomicU64::new(0);
 
+/// Turns off SQLite's allocation statistics, once, before SQLite starts.
+///
+/// With them on (`SQLITE_DEFAULT_MEMSTATUS=1`, the bundled build's default),
+/// every `sqlite3_malloc` and `sqlite3_free` in the process takes one global
+/// mutex to update the counters. sqlx copies each column of each row on its
+/// connection threads (`sqlite3_value_dup`) and frees the copies on whichever
+/// tokio thread drops the row, so concurrent reads queue on that lock: a
+/// 100-row list served about 9k requests a second on 1 connection and 7.5k
+/// on 64, with most thread time spent waiting on it (49k on 64 without it).
+/// orbic reads none of the statistics (`sqlite3_memory_used`,
+/// `sqlite3_status64`, heap limits). The setting covers the whole process, so
+/// other SQLite users in it lose them too.
+///
+/// `sqlite3_config` only works before SQLite initializes and must not race
+/// other SQLite calls; every SQLite connection orbic opens comes through here
+/// first. If something else in the process started SQLite earlier the call
+/// is refused (`SQLITE_MISUSE`) and SQLite keeps its default. The result is
+/// not reported: orbic-db has no logger, and a refusal changes nothing.
+///
+/// `Once` does not stop another library (`rusqlite`, plain sqlx) from
+/// starting SQLite on another thread at the same moment. In the bundled build
+/// the only effect of that race is miscounted statistics and heap-limit
+/// counters: both branches of SQLite's malloc, realloc and free call the same
+/// `xMalloc`, `xRealloc` and `xFree`.
+// The one FFI call: sqlx has no safe way to set this.
+#[allow(unsafe_code)]
+fn sqlite_setup() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let off: std::ffi::c_int = 0;
+        // SAFETY: a documented `sqlite3_config` option taking one `int`;
+        // `Once` keeps orbic's own SQLite calls from running alongside it.
+        // It does not exclude another library starting SQLite on another
+        // thread at the same moment. In the bundled build that race only
+        // miscounts the statistics and heap-limit counters: both branches
+        // call the same `xMalloc`, `xRealloc` and `xFree`, so memory is not
+        // at risk.
+        unsafe {
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MEMSTATUS, off);
+        }
+    });
+}
+
 impl Db {
     /// Connects to `url`: `postgres://...` or `sqlite:...`.
+    ///
+    /// For a `sqlite:` URL: the first SQLite `Db` turns off SQLite's memory
+    /// statistics and heap limits (`soft_heap_limit`/`hard_heap_limit`
+    /// pragmas) for the whole process.
     pub async fn connect(url: &str) -> HyveResult<Db> {
         let pool = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             Pool::Postgres(
@@ -80,6 +127,7 @@ impl Db {
                     .map_err(driver::error)?,
             )
         } else if url.starts_with("sqlite:") {
+            sqlite_setup();
             let opts: SqliteConnectOptions = url
                 .parse()
                 .map_err(|e| HyveError::internal(format!("invalid SQLite URL `{url}`: {e}")))?;
@@ -101,6 +149,9 @@ impl Db {
     /// the workspace's migrations applied (the `migrations/` directory next to
     /// the nearest `hyve.toml` at or above the working directory, if any).
     ///
+    /// The first SQLite `Db` turns off SQLite's memory statistics and heap
+    /// limits (`soft_heap_limit`/`hard_heap_limit` pragmas) for the whole process.
+    ///
     /// # Panics
     ///
     /// If the database cannot be created or a migration fails: this is a test
@@ -121,7 +172,11 @@ impl Db {
     }
 
     /// A fresh, empty SQLite database in memory.
+    ///
+    /// The first SQLite `Db` turns off SQLite's memory statistics and heap
+    /// limits (`soft_heap_limit`/`hard_heap_limit` pragmas) for the whole process.
     pub async fn empty_in_memory() -> Db {
+        sqlite_setup();
         let name = format!(
             "file:orbic-memory-{}-{}",
             std::process::id(),
@@ -424,6 +479,37 @@ pub(crate) fn find_workspace(start: &Path) -> Option<std::path::PathBuf> {
         .ancestors()
         .find(|d| d.join("hyve.toml").is_file())
         .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod sqlite_setup_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[allow(unsafe_code)]
+    async fn sqlite_keeps_no_allocation_statistics() {
+        let db = Db::empty_in_memory().await;
+        db.execute_script("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('a'), ('b');")
+            .await
+            .unwrap();
+        let rows = db
+            .exec()
+            .rows(
+                Text::Static("SELECT x FROM t"),
+                &[],
+                &[Want {
+                    name: "x",
+                    ty: crate::value::SqlType::Text,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        // SAFETY: reads one counter; no arguments, no pointers.
+        let used = unsafe { libsqlite3_sys::sqlite3_memory_used() };
+        // With the statistics on, this reads about 140 KB.
+        assert_eq!(used, 0, "SQLite still counts allocations");
+    }
 }
 
 #[cfg(test)]
