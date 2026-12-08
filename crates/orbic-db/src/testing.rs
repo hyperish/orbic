@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hyve_core::{HyveError, HyveResult};
 
 use crate::db::Db;
-use crate::migrate::{Migrations, workspace_root};
+use crate::migrate::{Migrations, of_workspace};
 
 /// The variable holding the server's URL (a database on it the harness may
 /// connect to, usually `postgres`).
@@ -33,10 +33,10 @@ impl TempPostgres {
     pub async fn new() -> TempPostgres {
         let migrations = std::env::current_dir()
             .ok()
-            .and_then(|d| workspace_root(&d))
-            .map(|root| Migrations::from_dir(&root.join("migrations")))
+            .map(|dir| of_workspace(&dir))
             .transpose()
             .unwrap_or_else(|e| panic!("TempPostgres: {e}"))
+            .flatten()
             .unwrap_or_default();
         Self::with_migrations(&migrations)
             .await
@@ -75,6 +75,12 @@ impl TempPostgres {
     /// The database.
     pub fn db(&self) -> &Db {
         &self.db
+    }
+
+    /// The database's URL, for more connection pools on it (another
+    /// replica of a server, say).
+    pub fn url(&self) -> String {
+        with_database(&self.server, &self.name)
     }
 
     /// Closes the pool and drops the database (dropping the harness does the

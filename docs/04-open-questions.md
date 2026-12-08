@@ -6,7 +6,10 @@
 
 ## 열려 있는 결정
 
-현재 0건입니다.
+- **운영 차단 요소의 기본값과 동작 (제안, 2026-12-08)**. 2026-12-08 점검이 찾은 orbic의 프로덕션 차단 요소 네 가지를 고친 변경의 선택들입니다. 결정이 나면 이 항목을 결정됨으로 옮깁니다.
+  - HTTP 한도 기본값: 요청 머리(유지 연결의 유휴 시간 겸) 75초, 본문 60초, 요청 실행 30초, 연결 1024개. 시간 초과 응답은 표에 `408`·`504`가 없어 본문은 `400 invalid_request`, 실행은 재시도 표시 없는 `503 timeout`입니다. `408`·`504`를 쓰려면 `hyperish/docs` `03-api-protocol.md` §4의 표에 행을 더해야 합니다. [연결의 시간 제한과 개수](03-adapters-and-pipeline.md)
+  - `Migrations::from_dir`가 없는 디렉터리를 오류로 봅니다. `hyve add api`가 `migrations/` 없는 워크스페이스(예: `serge-app`에서 시작)에 더한 서버는 `from_dir("migrations")`를 부르므로, 이 변경과 함께 내보내려면 `hyve`가 그때 `migrations/`를 만들거나 템플릿이 다르게 불러야 합니다. [마이그레이션 실행](01-dx-and-dsl.md)
+  - PostgreSQL TLS는 운영체제 신뢰 저장소(`tls-rustls-ring-native-roots`)를 씁니다. 신뢰 저장소가 없는 최소 이미지(`scratch`, distroless static)에서 `verify-full`은 `sslrootcert`가 필요합니다. 내장 루트(`webpki-roots`)를 쓰는 대안이 있습니다. `sslrootcert`는 운영체제 루트에 더해질 뿐이라(libpq와 다름) `verify-ca`는 공개 CA의 어떤 인증서든 받아들이므로 `verify-full`을 권합니다. [실행 기록](02-architecture.md)
 
 ## 결정됨
 

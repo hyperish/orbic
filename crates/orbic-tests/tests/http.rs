@@ -22,6 +22,7 @@ use orbic::{Cache, RateLimit};
 use orbic_adapter_http::{HttpApp, HttpConfig};
 use orbic_core::{OrbicApp, component};
 use orbic_tests::{AuthGuard, CurrentUser, Note, Store, add_note, delete_note};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -103,6 +104,23 @@ async fn slow(input: Valid<Wait>) -> HyveResult<String> {
     Ok("done".into())
 }
 
+/// Set when a `stuck` handler is dropped; it never finishes on its own.
+static STUCK_DROPPED: AtomicBool = AtomicBool::new(false);
+
+struct StuckFlag;
+
+impl Drop for StuckFlag {
+    fn drop(&mut self) {
+        STUCK_DROPPED.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn stuck() -> HyveResult<String> {
+    let _flag = StuckFlag;
+    std::future::pending::<()>().await;
+    Ok("never".into())
+}
+
 fn pipeline(config: HttpConfig) -> orbic_core::Pipeline {
     OrbicApp::new()
         .provide(Cache::in_memory())
@@ -113,6 +131,7 @@ fn pipeline(config: HttpConfig) -> orbic_core::Pipeline {
         .route(Method::Post, "/login", login)
         .route(Method::Get, "/broken", broken)
         .route(Method::Post, "/slow", slow)
+        .route(Method::Get, "/stuck", stuck)
         .mount("/v1", component().handle(add_note).handle(delete_note))
         .mount(
             "/limited",
@@ -141,7 +160,8 @@ fn config() -> HttpConfig {
 
 /// How a scenario reaches the app.
 enum Via {
-    Direct(HttpApp),
+    // Boxed: an app is much larger than a socket's handles.
+    Direct(Box<HttpApp>),
     Socket {
         addr: SocketAddr,
         stop: Option<oneshot::Sender<()>>,
@@ -151,11 +171,11 @@ enum Via {
 
 impl Via {
     fn direct(config: HttpConfig) -> Via {
-        Via::Direct(
+        Via::Direct(Box::new(
             HttpApp::new(pipeline(config))
                 .unwrap()
                 .allow_plaintext(true),
-        )
+        ))
     }
 
     async fn socket(config: HttpConfig) -> Via {
@@ -1034,4 +1054,187 @@ async fn direct_and_socket_answers_are_identical() {
         assert_eq!(x.body(), y.body(), "{path}");
     }
     socket.stop().await;
+}
+
+/// Reads until the server closes the connection; `None` if it is still open
+/// after `within` (generous: the bound is not what these tests measure).
+async fn until_closed(stream: &mut TcpStream, within: Duration) -> Option<String> {
+    let mut out = Vec::new();
+    match tokio::time::timeout(within, stream.read_to_end(&mut out)).await {
+        Ok(_) => Some(String::from_utf8_lossy(&out).into_owned()),
+        Err(_) => None,
+    }
+}
+
+/// Reads one `/health` answer (`ok`) off a kept-alive connection.
+async fn read_health(stream: &mut TcpStream) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !out.ends_with(b"\r\n\r\nok") {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(n > 0, "closed early: {}", String::from_utf8_lossy(&out));
+        out.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n";
+
+fn socket_addr(via: &Via) -> SocketAddr {
+    match via {
+        Via::Socket { addr, .. } => *addr,
+        Via::Direct(_) => unreachable!(),
+    }
+}
+
+#[hyve::test]
+async fn a_client_that_does_not_finish_its_headers_is_cut_off() {
+    let via = Via::socket(config().header_read_timeout(Some(Duration::from_millis(200)))).await;
+    let mut stream = TcpStream::connect(socket_addr(&via)).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nhost: localhost\r\n")
+        .await
+        .unwrap();
+    let answer = until_closed(&mut stream, Duration::from_secs(10))
+        .await
+        .expect("the connection was closed");
+    // hyper closes without an answer, outside the API's error table.
+    assert_eq!(answer, "", "{answer}");
+
+    // A client that never sends a byte is cut off the same way.
+    let mut silent = TcpStream::connect(socket_addr(&via)).await.unwrap();
+    assert!(
+        until_closed(&mut silent, Duration::from_secs(10))
+            .await
+            .is_some()
+    );
+    via.stop().await;
+}
+
+/// The head timeout runs from when a kept-alive connection is ready for its
+/// next request, so it is also the idle timeout (hence its 75 s default,
+/// above common proxies' 60 s).
+#[hyve::test]
+async fn an_idle_kept_alive_connection_closes_after_the_header_timeout() {
+    let via = Via::socket(config().header_read_timeout(Some(Duration::from_millis(300)))).await;
+    let mut stream = TcpStream::connect(socket_addr(&via)).await.unwrap();
+    stream.write_all(HEALTH).await.unwrap();
+    assert!(read_health(&mut stream).await.starts_with("HTTP/1.1 200"));
+    let rest = until_closed(&mut stream, Duration::from_secs(10))
+        .await
+        .expect("the idle connection was closed");
+    assert_eq!(rest, "");
+    via.stop().await;
+}
+
+#[hyve::test]
+async fn a_body_that_arrives_too_slowly_is_refused_and_the_connection_closes() {
+    let via = Via::socket(config().body_read_timeout(Some(Duration::from_millis(300)))).await;
+
+    // Stalled: 5 of 30 bytes, then nothing.
+    let mut stream = TcpStream::connect(socket_addr(&via)).await.unwrap();
+    stream
+        .write_all(b"POST /slow HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: 30\r\n\r\n{\"mil")
+        .await
+        .unwrap();
+    let answer = until_closed(&mut stream, Duration::from_secs(10))
+        .await
+        .expect("the connection was closed");
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    assert!(answer.contains(r#""code":"invalid_request""#), "{answer}");
+    assert!(answer.contains("did not arrive within 300ms"), "{answer}");
+
+    // Dripping: a byte every 50 ms never resets the deadline.
+    let mut stream = TcpStream::connect(socket_addr(&via)).await.unwrap();
+    stream
+        .write_all(b"POST /slow HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: 60\r\n\r\n")
+        .await
+        .unwrap();
+    let (mut read, mut write) = stream.into_split();
+    let drip = tokio::spawn(async move {
+        for _ in 0..60 {
+            if write.write_all(b" ").await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), read.read_to_end(&mut answer))
+        .await
+        .expect("the connection was closed")
+        .ok();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    drip.abort();
+    via.stop().await;
+}
+
+#[hyve::test]
+async fn a_request_past_its_time_is_cancelled_with_a_503_timeout() {
+    for via in Via::both(config().request_timeout(Some(Duration::from_millis(200)))).await {
+        let at = via.name();
+        STUCK_DROPPED.store(false, Ordering::SeqCst);
+        let r = via.send(get("/stuck")).await;
+        assert_eq!(
+            (r.status(), envelope(&r).0.as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "timeout"),
+            "{at}"
+        );
+        assert_eq!(header(&r, "retry-after"), None, "{at}: not retryable");
+        assert!(
+            body(&r).contains("did not finish within 200ms"),
+            "{at}: {}",
+            body(&r)
+        );
+        assert!(STUCK_DROPPED.load(Ordering::SeqCst), "{at}: cancelled");
+        // Within the time, answers are unchanged.
+        let r = via
+            .send(json_req("POST", "/slow", r#"{"millis":10}"#))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK, "{at}");
+        via.stop().await;
+    }
+}
+
+#[hyve::test]
+async fn past_max_connections_new_connections_wait_for_a_free_one() {
+    let via = Via::socket(config().max_connections(1)).await;
+    let addr = socket_addr(&via);
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    first.write_all(HEALTH).await.unwrap();
+    read_health(&mut first).await;
+
+    // The kernel completes the second connection, but nothing answers it
+    // while the first holds the only slot.
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    second.write_all(HEALTH).await.unwrap();
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), second.read(&mut buf))
+            .await
+            .is_err(),
+        "the second connection was served past the limit"
+    );
+    drop(first);
+    assert!(read_health(&mut second).await.starts_with("HTTP/1.1 200"));
+
+    // Shutdown still stops a server whose slots are all taken.
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    third.write_all(HEALTH).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), via.stop())
+        .await
+        .expect("serve returned at the limit");
+}
+
+#[hyve::test]
+async fn zero_connections_is_refused() {
+    let e = HttpApp::new(pipeline(config().max_connections(0))).unwrap_err();
+    assert!(
+        e.problems().iter().any(|p| p.contains("max_connections")),
+        "{e}"
+    );
 }

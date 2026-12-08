@@ -1,4 +1,5 @@
-//! The socket: HTTP/1.1 connections over `hyper`, graceful shutdown.
+//! The socket: HTTP/1.1 connections over `hyper`, their timeouts and
+//! number, graceful shutdown.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -12,9 +13,9 @@ use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::HttpApp;
@@ -81,7 +82,10 @@ impl HttpApp {
     /// (development and tests); otherwise TLS ends at a trusted proxy.
     ///
     /// Each request runs inside its connection's task, so a client that
-    /// disconnects cancels its request.
+    /// disconnects cancels its request. [`HttpConfig`](crate::HttpConfig)
+    /// bounds how long a client may take to send a request head and body,
+    /// how long a request may run, and how many connections are open at
+    /// once (past that, new ones wait in the listen backlog).
     pub async fn serve(
         mut self,
         mut listener: impl ServerListener,
@@ -98,26 +102,40 @@ impl HttpApp {
         });
         let (stop, stopped) = watch::channel(false);
         let mut connections = JoinSet::new();
+        // hyper enforces the head timeout only with a timer.
+        let mut http = http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(app.settings.header_read_timeout);
+        // `usize::MAX` asks for no limit; a semaphore holds at most this.
+        let slots = Arc::new(Semaphore::new(
+            app.settings.max_connections.min(Semaphore::MAX_PERMITS),
+        ));
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
                 () = &mut shutdown => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
-                accepted = listener.accept_peer() => {
-                    let Ok((stream, peer)) = accepted else {
+                accepted = async {
+                    // A free slot first: at the limit, new connections wait
+                    // in the listen backlog. Both waits are cancel-safe.
+                    let slot = slots.clone().acquire_owned().await;
+                    (slot, listener.accept_peer().await)
+                } => {
+                    let (Ok(slot), Ok((stream, peer))) = accepted else {
                         // Out of descriptors and the like: back off, keep serving.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     };
                     let app = app.clone();
+                    let http = http.clone();
                     let mut stopped = stopped.clone();
                     connections.spawn(async move {
+                        let _slot = slot;
                         let service = service_fn(move |req| {
                             let app = app.clone();
                             async move { Ok::<_, Infallible>(app.serve_one(req, peer).await) }
                         });
-                        let conn = http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), service);
+                        let conn = http.serve_connection(TokioIo::new(stream), service);
                         tokio::pin!(conn);
                         let stop_requested = async move {
                             // The guard `wait_for` returns is not `Send`; drop it here.
@@ -157,7 +175,15 @@ impl HttpApp {
         peer: SocketAddr,
     ) -> hyper::Response<SocketBody> {
         let (parts, body) = req.into_parts();
-        let body = crate::body::collect(body, self.settings.max_body).await;
+        // One deadline for the whole body: a client sending a byte now and
+        // then would outlast a per-read timeout.
+        let read = crate::body::collect(body, self.settings.max_body);
+        let body = match self.settings.body_read_timeout {
+            Some(limit) => tokio::time::timeout(limit, read)
+                .await
+                .unwrap_or_else(|_| Err(crate::body_timeout(limit))),
+            None => read.await,
+        };
         #[cfg(feature = "serge")]
         {
             self.socket_answer(&parts, body, peer).await

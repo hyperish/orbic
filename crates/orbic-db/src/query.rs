@@ -462,6 +462,34 @@ pub(crate) async fn applied_migrations(db: &Db) -> HyveResult<Vec<(String, Strin
         .collect())
 }
 
+/// The recorded checksum of migration `name`, read in `tx` (under the
+/// migration lock).
+pub(crate) async fn migration_checksum(tx: &Tx, name: &str) -> HyveResult<Option<String>> {
+    let binds = [Bind {
+        value: DbValue::Text(name.to_owned()),
+        ty: SqlType::Text,
+    }];
+    let want = [Want {
+        name: "checksum",
+        ty: SqlType::Text,
+    }];
+    let rows = tx
+        .clone()
+        .exec()
+        .rows(
+            Text::Static("SELECT checksum FROM _orbic_migrations WHERE name = $1"),
+            &binds,
+            &want,
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .find_map(|r| match <[DbValue; 1]>::try_from(r) {
+            Ok([DbValue::Text(c)]) => Some(c),
+            _ => None,
+        }))
+}
+
 pub(crate) async fn record_migration(tx: &Tx, name: &str, checksum: &str) -> HyveResult<()> {
     let binds = [
         Bind {
