@@ -106,7 +106,10 @@ impl HttpApp {
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
             .header_read_timeout(app.settings.header_read_timeout);
-        let slots = Arc::new(Semaphore::new(app.settings.max_connections));
+        // `usize::MAX` asks for no limit; a semaphore holds at most this.
+        let slots = Arc::new(Semaphore::new(
+            app.settings.max_connections.min(Semaphore::MAX_PERMITS),
+        ));
         tokio::pin!(shutdown);
         loop {
             tokio::select! {

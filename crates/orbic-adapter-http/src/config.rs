@@ -136,7 +136,8 @@ impl HttpConfig {
 
     /// How many connections a server holds open at once. At the limit it
     /// stops accepting and new connections wait in the listen backlog until
-    /// one closes. At least 1. [`DEFAULT_MAX_CONNECTIONS`] unless set.
+    /// one closes. At least 1; `usize::MAX` for no limit.
+    /// [`DEFAULT_MAX_CONNECTIONS`] unless set.
     pub fn max_connections(mut self, limit: usize) -> Self {
         self.max_connections = limit;
         self

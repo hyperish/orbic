@@ -135,15 +135,21 @@ fn changed(name: &str) -> HyveError {
     ))
 }
 
-/// Applies what is missing. Already-recorded migrations are skipped without
-/// the lock; each missing one is looked up again under it, since another
-/// server may have applied it meanwhile.
+/// Applies what is missing. A database that is up to date costs one read
+/// and no lock, so a restarting server does not wait for another's long
+/// migration. Each missing migration is looked up again under the lock,
+/// since another server may have applied it meanwhile.
 pub(crate) async fn apply(db: &Db, migrations: &Migrations) -> HyveResult<()> {
-    // Under the lock too: two `CREATE TABLE IF NOT EXISTS` at the same moment
-    // can collide on PostgreSQL's catalog.
-    db.migration_tx(|tx| async move { tx.execute_script(TABLE).await })
-        .await?;
-    let applied = crate::query::applied_migrations(db).await?;
+    let applied = match crate::query::applied_migrations(db).await {
+        Ok(applied) => applied,
+        // No table yet. Created under the lock: two `CREATE TABLE IF NOT
+        // EXISTS` at the same moment can collide on PostgreSQL's catalog.
+        Err(_) => {
+            db.migration_tx(|tx| async move { tx.execute_script(TABLE).await })
+                .await?;
+            crate::query::applied_migrations(db).await?
+        }
+    };
     for m in migrations.for_dialect(db.dialect()) {
         let sum = m.checksum();
         match applied.iter().find(|(n, _)| *n == m.name) {

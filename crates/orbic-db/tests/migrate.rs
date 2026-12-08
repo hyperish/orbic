@@ -78,6 +78,67 @@ async fn postgres_replicas_starting_at_once_apply_each_migration_once() {
     pg.close().await;
 }
 
+/// A server that is up to date starts without the lock; one with a
+/// migration to apply waits for it.
+#[tokio::test]
+async fn only_servers_with_migrations_to_apply_wait_for_the_lock() {
+    let pg = TempPostgres::with_migrations(&Migrations::default())
+        .await
+        .unwrap();
+    let applied = migrations("");
+    pg.db().migrate(&applied).await.unwrap();
+
+    // Another server holds the lock, as during a long migration.
+    let holder = Db::connect(&pg.url()).await.unwrap();
+    let (locked, is_locked) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let held = tokio::spawn(async move {
+        holder
+            .tx(|tx| async move {
+                tx.execute_script(&format!(
+                    "SELECT pg_advisory_xact_lock({})",
+                    orbic_db::MIGRATION_LOCK_KEY
+                ))
+                .await?;
+                let _ = locked.send(());
+                let _ = released.await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        holder.close().await;
+    });
+    is_locked.await.unwrap();
+
+    let replica = Db::connect(&pg.url()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), replica.migrate(&applied))
+        .await
+        .expect("an up-to-date server waited for the lock")
+        .unwrap();
+
+    let newer = Migrations::new(
+        migrations("")
+            .for_dialect(Dialect::Postgres)
+            .map(|m| (m.name.clone(), m.sql.clone()))
+            .chain([(
+                "0003_third.sql".to_owned(),
+                "INSERT INTO once VALUES (3);".to_owned(),
+            )]),
+    );
+    let waiting = tokio::spawn({
+        let replica = replica.clone();
+        async move { replica.migrate(&newer).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "a pending migration did not wait");
+    release.send(()).unwrap();
+    held.await.unwrap();
+    waiting.await.unwrap().unwrap();
+    check(pg.db(), "(SELECT count(*) FROM once) = 3").await;
+    replica.close().await;
+    pg.close().await;
+}
+
 #[tokio::test]
 async fn sqlite_processes_sharing_a_file_apply_each_migration_once() {
     let dir = std::env::temp_dir().join(format!("orbic-migrate-race-{}", std::process::id()));
