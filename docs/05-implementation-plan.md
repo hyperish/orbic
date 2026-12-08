@@ -69,7 +69,7 @@ Phase 2 인수에서는 프록시의 HTTP/2 클라이언트와 HTTP/1.1 오리�
 
 - PostgreSQL TLS: TLS만 받는 앞단에서 `prefer`·`require`가 TLS로 연결되고 `verify-full`이 CA를 검사합니다. 테스트 서버에서는 TLS가 켜져 있으면 `require` 세션이 암호화되고, 꺼져 있으면 `require`가 실패합니다(CI는 켬). [TLS 테스트](../crates/orbic-db/tests/tls.rs)
 - HTTP 한도: 머리를 끝내지 않는 클라이언트와 아무것도 보내지 않는 클라이언트의 연결이 닫히고, 유휴 유지 연결도 같은 한도로 닫힙니다. 멈추거나 50 ms마다 한 바이트씩 보내는 본문은 `400`을 받고 연결이 닫힙니다. 한도를 넘긴 요청은 `HttpApp::handle`과 소켓 양쪽에서 `503 timeout`이며 핸들러가 취소됩니다. 연결 한도 1에서 두 번째 연결은 첫 연결이 닫힐 때까지 답을 받지 못하고, 그 상태에서도 셧다운이 끝납니다. [HTTP 테스트](../crates/orbic-tests/tests/http.rs)
-- 종료 신호: 테스트 프로세스가 자기에게 SIGTERM을 보내면 `/health`가 `503`이 되고, 실행 중인 요청이 끝난 뒤 `serve`가 돌아옵니다. SIGINT만 기다리던 방식에서는 SIGTERM이 테스트 프로세스를 끝냅니다. [SIGTERM 테스트](../crates/orbic/tests/shutdown.rs)
+- 종료 신호: 테스트 프로세스가 자기에게 SIGTERM을 보내면 리스너가 닫혀 새 연결(`/health`)이 거부되고, 실행 중인 요청이 끝난 뒤 `serve`가 돌아옵니다. SIGINT만 기다리던 방식에서는 SIGTERM이 테스트 프로세스를 끝냅니다. [SIGTERM 테스트](../crates/orbic/tests/shutdown.rs)
 - 마이그레이션: 별도 풀 네 개가 같은 DB에 동시에 `migrate`를 불러도 PostgreSQL(첫 마이그레이션에 `pg_sleep(0.3)`)과 SQLite 파일(쓰기 전에 느린 읽기) 모두 한 번씩만 적용됩니다. 잠금이 없으면 PostgreSQL은 중복 키, SQLite는 `database is locked`로 실패합니다. 다른 서버가 잠금을 쥔 동안 최신 상태의 서버는 기다리지 않고 시작하고, 적용할 마이그레이션이 있는 서버는 잠금이 풀린 뒤 적용합니다(매번 잠금을 잡던 첫 구현에서는 최신 서버도 기다려 실패). 없는 `migrations/`는 경로를 담은 오류이고, `migrations/` 없는 워크스페이스의 `Db::in_memory()`는 그대로 동작합니다. [동시 시작 테스트](../crates/orbic-db/tests/migrate.rs) · [디렉터리 테스트](../crates/orbic-db/src/migrate.rs)
 
 ### 프리릴리스 기록

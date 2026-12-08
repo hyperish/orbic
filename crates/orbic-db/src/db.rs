@@ -259,7 +259,13 @@ impl Db {
             ),
             Pool::Sqlite(p) => TxConn::Sqlite(p.begin().await.map_err(driver::error)?),
             Pool::Postgres(p) => {
-                let mut tx = p.begin().await.map_err(driver::error)?;
+                let mut tx = if migration_lock {
+                    p.begin_with(sqlx::AssertSqlSafe("BEGIN ISOLATION LEVEL READ COMMITTED"))
+                        .await
+                } else {
+                    p.begin().await
+                }
+                .map_err(driver::error)?;
                 if migration_lock {
                     sqlx::query("SELECT pg_advisory_xact_lock($1)")
                         .bind(MIGRATION_LOCK_KEY)

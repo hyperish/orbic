@@ -38,9 +38,15 @@ pub fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     }
     #[cfg(not(unix))]
     {
-        async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
+        // `tokio::signal::ctrl_c()` registers only when first polled; this
+        // registers now, like the Unix branch.
+        let ctrl_c = tokio::signal::windows::ctrl_c().ok();
+        async move {
+            match ctrl_c {
+                Some(mut c) => {
+                    c.recv().await;
+                }
+                None => std::future::pending::<()>().await,
             }
         }
     }

@@ -78,6 +78,30 @@ async fn postgres_replicas_starting_at_once_apply_each_migration_once() {
     pg.close().await;
 }
 
+/// The re-check under the lock must see what the holder committed, so
+/// the migration transaction is READ COMMITTED whatever the database's
+/// default. Under REPEATABLE READ its snapshot is taken before the lock
+/// wait, and a waiting replica would run the migration again.
+#[tokio::test]
+async fn the_lock_works_under_a_repeatable_read_default() {
+    let pg = TempPostgres::with_migrations(&Migrations::default())
+        .await
+        .unwrap();
+    pg.db()
+        .execute_script(
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation = %L', current_database(), 'repeatable read'); END $$",
+        )
+        .await
+        .unwrap();
+    let migrations = migrations("SELECT pg_sleep(0.3); ");
+    for (i, r) in race(&pg.url(), &migrations).await.into_iter().enumerate() {
+        r.unwrap_or_else(|e| panic!("replica {i}: {e}"));
+    }
+    check(pg.db(), "(SELECT count(*) FROM once) = 2").await;
+    check(pg.db(), "(SELECT count(*) FROM _orbic_migrations) = 2").await;
+    pg.close().await;
+}
+
 /// A server that is up to date starts without the lock; one with a
 /// migration to apply waits for it.
 #[tokio::test]
