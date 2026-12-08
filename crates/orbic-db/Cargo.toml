@@ -26,6 +26,8 @@ tokio = { workspace = true, features = ["sync", "rt"] }
 
 [dev-dependencies]
 hyve = { workspace = true, features = ["test"] }
+# `#[tokio::test]` in this crate's own tests, so they build without the workspace.
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true
