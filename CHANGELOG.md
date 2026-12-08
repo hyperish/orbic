@@ -12,7 +12,46 @@ together. Entries that break existing users start with **Breaking:**.
 
 ## [Unreleased]
 
+### Added
+
+- PostgreSQL over TLS. sqlx is now built with rustls and the system's trusted
+  roots. `sslmode=prefer` (the default) uses TLS when the server offers it,
+  and `require`, `verify-ca` and `verify-full` work. Unlike libpq, `require`
+  does not check the certificate, and `sslrootcert` adds to the system roots
+  instead of replacing them, so use `verify-full`. Every orbic server now
+  compiles rustls.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
+- `HttpConfig::header_read_timeout` (default 75 s, also the idle timeout of a
+  kept-alive connection), `body_read_timeout` (60 s, then `400`),
+  `request_timeout` (30 s, then `503` with code `timeout`) and
+  `max_connections` (1024). The timeouts take `None` to turn them off.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
+- `orbic::shutdown_signal()` completes on SIGINT or SIGTERM (Ctrl-C on
+  Windows), so `serve` drains under `docker stop`, Kubernetes and systemd as
+  it does on Ctrl-C.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
+
 ### Changed
+
+- **Breaking:** HTTP requests have time limits by default: a request that
+  takes over 30 s is cancelled and answered `503 timeout`, a body that takes
+  over 60 s is answered `400`, a request head not read in 75 s closes the
+  connection, and at 1024 open connections new ones wait. Before, only
+  hyper's header timeout was set, and it never fired because hyper had no
+  timer.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
+- **Breaking:** `Migrations::from_dir` fails when the directory is missing;
+  it returned no migrations before. `Db::in_memory()`, `TempPostgres` and
+  `hyve-orbic` still work without one.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
+- Each pending migration runs under a lock (`pg_advisory_xact_lock` in a
+  `READ COMMITTED` transaction on PostgreSQL, `BEGIN IMMEDIATE` on SQLite),
+  so replicas that start together apply it once. A server whose database is
+  up to date takes no lock.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
+- `orbic-msa`'s service client drops idle connections after 60 s, before a
+  server's 75 s idle timeout closes them.
+  ([#21](https://github.com/hyperish/orbic/pull/21))
 
 - **Breaking:** The first SQLite `Db` a process opens (`Db::connect` with a
   `sqlite:` URL, `Db::in_memory`, `Db::empty_in_memory`) turns off SQLite's
