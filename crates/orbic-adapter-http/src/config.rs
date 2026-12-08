@@ -12,6 +12,25 @@ pub const DEFAULT_SESSION_COOKIE: &str = "hyperish_session";
 /// [`HttpConfig::max_body`] sets another limit: 1 MiB.
 pub const DEFAULT_MAX_BODY: usize = 1 << 20;
 
+/// [`HttpConfig::header_read_timeout`] unless set: 75 s, above the 60 s
+/// upstream idle timeout of common proxies (AWS ALB, nginx), since it also
+/// closes idle kept-alive connections.
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// [`HttpConfig::body_read_timeout`] unless set: 60 s for the whole body,
+/// which takes a 1 MiB body ([`DEFAULT_MAX_BODY`]) at 18 KB/s or more.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`HttpConfig::request_timeout`] unless set: 30 s, the default
+/// [`shutdown_grace`](HttpConfig::shutdown_grace), so a draining server
+/// never has to cancel a request that is within its time.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`HttpConfig::max_connections`] unless set. With the 1 MiB
+/// [`DEFAULT_MAX_BODY`] it bounds buffered request bodies to 1 GiB, and it is
+/// the common default limit of open files.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
 /// HTTP adapter settings.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -21,6 +40,10 @@ pub struct HttpConfig {
     pub(crate) metrics_from: Vec<String>,
     pub(crate) session_cookie: String,
     pub(crate) shutdown_grace: Duration,
+    pub(crate) header_read_timeout: Option<Duration>,
+    pub(crate) body_read_timeout: Option<Duration>,
+    pub(crate) request_timeout: Option<Duration>,
+    pub(crate) max_connections: usize,
 }
 
 impl Default for HttpConfig {
@@ -32,6 +55,10 @@ impl Default for HttpConfig {
             metrics_from: vec!["127.0.0.0/8".into(), "::1/128".into()],
             session_cookie: DEFAULT_SESSION_COOKIE.into(),
             shutdown_grace: Duration::from_secs(30),
+            header_read_timeout: Some(DEFAULT_HEADER_READ_TIMEOUT),
+            body_read_timeout: Some(DEFAULT_BODY_READ_TIMEOUT),
+            request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
@@ -73,6 +100,45 @@ impl HttpConfig {
     /// cancelling them (30 s).
     pub fn shutdown_grace(mut self, grace: Duration) -> Self {
         self.shutdown_grace = grace;
+        self
+    }
+
+    /// How long a connection may take to send a complete request head
+    /// (request line and headers), counted from when it is ready for one: on
+    /// connecting, and after each response on a kept-alive connection. Past
+    /// it the connection is closed without an answer, so this is also the
+    /// idle timeout of kept-alive connections: keep it above the upstream
+    /// idle timeout of the proxy in front, or the proxy may reuse a
+    /// connection as it closes. `None` turns it off.
+    /// [`DEFAULT_HEADER_READ_TIMEOUT`] unless set.
+    pub fn header_read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.header_read_timeout = timeout;
+        self
+    }
+
+    /// How long the whole request body may take to arrive once the head
+    /// has. Past it the answer is `400 invalid_request` and the connection
+    /// closes. `None` turns it off. [`DEFAULT_BODY_READ_TIMEOUT`] unless set.
+    pub fn body_read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.body_read_timeout = timeout;
+        self
+    }
+
+    /// How long a request may run once its body has arrived: the handler,
+    /// and for a page the time to its first byte (the rest streams). Past it
+    /// the request is cancelled and the answer is `503 timeout`, without
+    /// `Retry-After` since the work may have partly happened. `None` turns
+    /// it off. [`DEFAULT_REQUEST_TIMEOUT`] unless set.
+    pub fn request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// How many connections a server holds open at once. At the limit it
+    /// stops accepting and new connections wait in the listen backlog until
+    /// one closes. At least 1. [`DEFAULT_MAX_CONNECTIONS`] unless set.
+    pub fn max_connections(mut self, limit: usize) -> Self {
+        self.max_connections = limit;
         self
     }
 }

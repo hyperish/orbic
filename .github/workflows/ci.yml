@@ -54,6 +54,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: orbic
+      # The image's snakeoil certificate turns TLS on, so the PostgreSQL tests
+      # (sqlx's default `sslmode=prefer`) run encrypted, as against a managed
+      # database, and orbic-db's `tests/tls.rs` checks `sslmode=require`
+      # against a real TLS server (docs/02-architecture.md §3, 2026-12-08).
+      - name: Turn on TLS in the PostgreSQL service
+        run: |
+          pg() { docker exec "${{ job.services.postgres.id }}" psql -U postgres -v ON_ERROR_STOP=1 "$@"; }
+          pg -c "ALTER SYSTEM SET ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'" \
+             -c "ALTER SYSTEM SET ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'" \
+             -c "ALTER SYSTEM SET ssl = on" \
+             -c "SELECT pg_reload_conf()"
+          for _ in 1 2 3 4 5; do
+            [ "$(pg -tAc 'SHOW ssl')" = on ] && exit 0
+            sleep 1
+          done
+          echo "the PostgreSQL service did not turn TLS on" >&2
+          exit 1
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy

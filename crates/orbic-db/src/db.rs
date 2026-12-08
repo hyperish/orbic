@@ -64,6 +64,13 @@ impl fmt::Debug for Db {
     }
 }
 
+/// The PostgreSQL advisory lock key [`Db::migrate`] holds while it applies
+/// a migration (`pg_advisory_xact_lock`): the 64-bit FNV-1a hash of
+/// `_orbic_migrations`, as a signed integer. Advisory locks belong to one
+/// database, so other databases on the server do not wait on it. In
+/// `pg_locks` it shows as `classid` 4016831570, `objid` 2671494365 and `objsubid` 1.
+pub const MIGRATION_LOCK_KEY: i64 = -1_194_583_844_347_722_531;
+
 // Let the SQLite worker run ahead during batched reads without an unbounded row queue.
 const SQLITE_ROW_BUFFER: usize = 256;
 
@@ -158,12 +165,13 @@ impl Db {
     /// and development helper.
     pub async fn in_memory() -> Db {
         let db = Self::empty_in_memory().await;
-        let root = std::env::current_dir()
+        let migrations = std::env::current_dir()
             .ok()
-            .and_then(|d| crate::migrate::workspace_root(&d));
-        if let Some(root) = root {
-            let migrations = Migrations::from_dir(&root.join("migrations"))
-                .unwrap_or_else(|e| panic!("Db::in_memory: {e}"));
+            .map(|dir| crate::migrate::of_workspace(&dir))
+            .transpose()
+            .unwrap_or_else(|e| panic!("Db::in_memory: {e}"))
+            .flatten();
+        if let Some(migrations) = migrations {
             db.migrate(&migrations)
                 .await
                 .unwrap_or_else(|e| panic!("Db::in_memory: {e}"));
@@ -221,9 +229,46 @@ impl Db {
         F: FnOnce(Tx) -> Fut,
         Fut: Future<Output = HyveResult<T>>,
     {
+        self.run_tx(false, f).await
+    }
+
+    /// [`tx`](Self::tx) holding the migration lock until it commits or rolls
+    /// back: on PostgreSQL the transaction-level advisory lock
+    /// [`MIGRATION_LOCK_KEY`], on SQLite the database's write lock (`BEGIN
+    /// IMMEDIATE`). Servers starting at once take turns; the lock goes with
+    /// the transaction, so a cancelled or failed migration cannot leave it
+    /// held on a pooled connection.
+    pub(crate) async fn migration_tx<T, F, Fut>(&self, f: F) -> HyveResult<T>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = HyveResult<T>>,
+    {
+        self.run_tx(true, f).await
+    }
+
+    async fn run_tx<T, F, Fut>(&self, migration_lock: bool, f: F) -> HyveResult<T>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = HyveResult<T>>,
+    {
         let conn = match &self.pool {
+            Pool::Sqlite(p) if migration_lock => TxConn::Sqlite(
+                p.begin_with(sqlx::AssertSqlSafe("BEGIN IMMEDIATE"))
+                    .await
+                    .map_err(driver::error)?,
+            ),
             Pool::Sqlite(p) => TxConn::Sqlite(p.begin().await.map_err(driver::error)?),
-            Pool::Postgres(p) => TxConn::Postgres(p.begin().await.map_err(driver::error)?),
+            Pool::Postgres(p) => {
+                let mut tx = p.begin().await.map_err(driver::error)?;
+                if migration_lock {
+                    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                        .bind(MIGRATION_LOCK_KEY)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(driver::error)?;
+                }
+                TxConn::Postgres(tx)
+            }
         };
         let tx = Tx {
             inner: Arc::new(Mutex::new(Some(conn))),

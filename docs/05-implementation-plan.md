@@ -63,6 +63,15 @@ Phase 1(`v0.1.0`)의 작업 순서와 완료 기준입니다. Phase 1에 들어�
 
 Phase 2 인수에서는 프록시의 HTTP/2 클라이언트와 HTTP/1.1 오리진 간 SSR 첫 청크·취소, L2를 공유하는 두 서버의 세션 철회를 확인합니다. 파일 저장 어댑터는 임시 디렉터리와 로컬 S3 호환 서버에서 업로드 재개·중단, 무결성 검증 실패 시 비공개 유지, 완료 후 재조회를 검사합니다. [HTTP 오리진](03-adapters-and-pipeline.md#http-origin) · [L2 하네스](01-dx-and-dsl.md#dev-cache) · [파일 저장 계약](03-adapters-and-pipeline.md#deployment-storage)
 
+### 운영 차단 요소 검증 (제안, 2026-12-08)
+
+2026-12-08 점검이 찾은 네 차단 요소에 각각 실패하던 테스트를 더했습니다. 각 테스트는 고치기 전의 코드(TLS 피처 없음, 타이머·본문 기한·연결 한도 없음, SIGINT만 기다림, 잠금 없음)로 되돌려 실패하는 것을 확인했습니다.
+
+- PostgreSQL TLS: TLS만 받는 앞단에서 `prefer`·`require`가 TLS로 연결되고 `verify-full`이 CA를 검사합니다. 테스트 서버에서는 TLS가 켜져 있으면 `require` 세션이 암호화되고, 꺼져 있으면 `require`가 실패합니다(CI는 켬). [TLS 테스트](../crates/orbic-db/tests/tls.rs)
+- HTTP 한도: 머리를 끝내지 않는 클라이언트와 아무것도 보내지 않는 클라이언트의 연결이 닫히고, 유휴 유지 연결도 같은 한도로 닫힙니다. 멈추거나 50 ms마다 한 바이트씩 보내는 본문은 `400`을 받고 연결이 닫힙니다. 한도를 넘긴 요청은 `HttpApp::handle`과 소켓 양쪽에서 `503 timeout`이며 핸들러가 취소됩니다. 연결 한도 1에서 두 번째 연결은 첫 연결이 닫힐 때까지 답을 받지 못하고, 그 상태에서도 셧다운이 끝납니다. [HTTP 테스트](../crates/orbic-tests/tests/http.rs)
+- 종료 신호: 테스트 프로세스가 자기에게 SIGTERM을 보내면 `/health`가 `503`이 되고, 실행 중인 요청이 끝난 뒤 `serve`가 돌아옵니다. SIGINT만 기다리던 방식에서는 SIGTERM이 테스트 프로세스를 끝냅니다. [SIGTERM 테스트](../crates/orbic/tests/shutdown.rs)
+- 마이그레이션: 별도 풀 네 개가 같은 DB에 동시에 `migrate`를 불러도 PostgreSQL(첫 마이그레이션에 `pg_sleep(0.3)`)과 SQLite 파일(쓰기 전에 느린 읽기) 모두 한 번씩만 적용됩니다. 잠금이 없으면 PostgreSQL은 중복 키, SQLite는 `database is locked`로 실패합니다. 없는 `migrations/`는 경로를 담은 오류이고, `migrations/` 없는 워크스페이스의 `Db::in_memory()`는 그대로 동작합니다. [동시 시작 테스트](../crates/orbic-db/tests/migrate.rs) · [디렉터리 테스트](../crates/orbic-db/src/migrate.rs)
+
 ### 프리릴리스 기록
 
 - **`0.1.0-alpha.0` (2026-11-25)**: 태그 `v0.1.0-alpha.0`은 `8225d7a`입니다. `hyve` `0.1.0-alpha.0`이 배포된 뒤 패치 없이 레지스트리 기준으로 `cargo publish --workspace --dry-run`을 리허설했고, 공개 크레이트 10개를 의존 순서대로 crates.io에 배포했습니다. **확정의 실행 방식을 바꿈**: 사용자 결정으로 위 기준을 모두 채우기 전에 배포했습니다. **포크 검증**은 미완입니다. `quick_cache`·`sqlx`·`hyper`·`utoipa`는 포크 없이 고정 의존이며(`02-architecture.md` §3 실행 기록), 포크본이 없으므로 이 기준은 충족으로 보지 않습니다. PR을 거치지 않았기 때문에 `main`이 아닌 `feat/phase1`의 커밋에 태그했습니다. 레지스트리에서 받아 확인한 것은 둘입니다. `cargo install orbic-cli --version =0.1.0-alpha.0`이 설치되어 `hyve-orbic stages`가 `codegen`을 알립니다. 또 경로 없이 `hyve`·`orbic` `=0.1.0-alpha.0`에만 의존하는 새 크레이트(`hyve.toml`과 `migrations/` 포함)에서 `#[table]` 모델, `Db::in_memory()` 마이그레이션, `Valid<T>` 거부(`400`), `TestClient` 생성·목록 테스트가 통과합니다.
