@@ -64,7 +64,8 @@ Released together with hyve 0.1.3 and serge 0.1.3.
 
 ### Added
 
-- Every published crate carries the MIT `LICENSE` file (commit 432d63f).
+- Every published crate carries the MIT `LICENSE` file
+  ([432d63f](https://github.com/hyperish/orbic/commit/432d63f)).
 
 ### Fixed
 
@@ -86,7 +87,8 @@ Released together with hyve 0.1.3 and serge 0.1.3.
 Released together with hyve 0.1.2 and serge 0.1.2. orbic's own behaviour is
 unchanged since 0.1.1. With hyve 0.1.2, the first `hyve dev` installs
 `orbic-cli` at the workspace's version into `hyve-tools` in Cargo's home if it
-is missing; a `hyve-orbic` already on `PATH` is used instead.
+is missing; a `hyve-orbic` on `PATH` at the workspace's version is used
+instead.
 
 ### Changed
 
@@ -147,7 +149,7 @@ First non-prerelease version. Released together with hyve 0.1.0 and serge
 
 ### Added
 
-- Optional features of the `orbic` crate, each backed by its own crate:
+- Optional features of the `orbic` crate, most backed by their own crate:
   - `cache-redis`: shared Redis/Valkey cache, sessions, request limits and
     idempotency.
   - `storage` and `storage-s3`: streamed, verified file uploads on local disk,
@@ -166,7 +168,8 @@ First non-prerelease version. Released together with hyve 0.1.0 and serge
 ### Changed
 
 - **Breaking:** The `hyve-orbic preview` command is now `hyve-orbic dev`, and
-  `hyve-orbic stages` lists `dev` instead of `preview` (commit ffb2d27).
+  `hyve-orbic stages` lists `dev` instead of `preview`
+  ([ffb2d27](https://github.com/hyperish/orbic/commit/ffb2d27)).
 
 ## [0.1.0-alpha.1] - 2026-11-25
 

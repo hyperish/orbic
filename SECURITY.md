@@ -15,10 +15,13 @@ together. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem.
+Do not open a public issue or pull request for a vulnerability.
 
 Use GitHub's private vulnerability reporting: the Security tab of this
 repository, Report a vulnerability.
+
+If the problem is in hyve or serge rather than orbic, report it in that
+repository instead.
 
 Include what you can of the following:
 

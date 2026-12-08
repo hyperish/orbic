@@ -2,7 +2,7 @@
 
 하이퍼리쉬(Hyperish) 프레임워크 패밀리의 **Rust 스타일 컴포넌트(Component) 조립식 백엔드 프레임워크** 레포입니다.
 
-> **상태: 0.x 프리뷰.** API와 CLI는 릴리스마다 바뀔 수 있으며, 지금까지는 패치 버전에서도 호환을 깨는 변경이 있었습니다. `hyve`·`orbic`·`serge`는 한 버전으로 함께 릴리스하고 서로를 정확한 버전(`=0.1.x`)으로 고정하므로, 셋을 함께 올립니다. 변경 내역은 [CHANGELOG.md](CHANGELOG.md), 보안 문제 제보와 지원 버전은 [SECURITY.md](SECURITY.md)를 봅니다.
+> **상태: 0.x 프리뷰입니다.** API와 CLI는 릴리스마다 바뀔 수 있고, 지금까지는 패치 버전(0.1.x)에서도 호환을 깨는 변경이 있었습니다. `hyve`·`orbic`·`serge`는 한 버전으로 함께 릴리스하고 서로를 정확한 버전(예: `=0.1.4`)으로 고정하므로, 셋을 함께 올립니다. 바뀐 점은 [CHANGELOG.md](CHANGELOG.md)에, 보안 문제를 비공개로 알리는 방법과 지원 버전은 [SECURITY.md](SECURITY.md)에 있습니다.
 
 데이터베이스(DB/ORM 쿼리), 캐시(Cache), 미들웨어(Middleware), 인증·권한(Auth), 마이크로서비스(MSA), 실시간 통신(WebSocket / WebTransport), OpenAPI 3.1 JSON 문서 자동 생성·서빙, 인메모리 `TestClient` 등 **백엔드 전반의 도메인**을 다룹니다.
 
