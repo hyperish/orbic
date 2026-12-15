@@ -25,9 +25,13 @@ sqlx-sqlite = { version = "=0.9.1", optional = true, features = ["offline"] }
 tokio = { workspace = true, features = ["sync", "rt"] }
 
 [dev-dependencies]
+base64.workspace = true
+futures-util.workspace = true
 hyve = { workspace = true, features = ["test"] }
+rcgen.workspace = true
 # `#[tokio::test]` in this crate's own tests, so they build without the workspace.
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

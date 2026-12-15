@@ -49,6 +49,10 @@ impl Service {
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(30))
+            // Under the servers' 75 s idle timeout (orbic-adapter-http's
+            // `DEFAULT_HEADER_READ_TIMEOUT`): calls are not retried, so the
+            // client must drop an idle connection before a server closes it.
+            .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| HyveError::internal(format!("initializing service client: {e}")))?;
         let service = Self {

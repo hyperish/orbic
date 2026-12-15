@@ -42,7 +42,7 @@ pub use crate::in_process::InProcess;
 #[cfg(feature = "server")]
 pub use crate::testing::{TestClient, TestRequest, TestResponse};
 #[cfg(feature = "server")]
-pub use orbic_adapter_http::{HttpApp, HttpConfig, HttpError, ServerListener};
+pub use orbic_adapter_http::{HttpApp, HttpConfig, HttpError, ServerListener, shutdown_signal};
 #[cfg(feature = "server")]
 pub use orbic_auth::{AuthConfig, AuthGuard, Client, SessionUser, SignedIn};
 #[cfg(feature = "server")]
@@ -112,7 +112,14 @@ pub fn openapi_json(app: OrbicApp) -> Result<String, BuildError> {
 }
 
 /// Serves `app` over HTTP/1.1 on `listener` until `shutdown` resolves
-/// ([`HttpApp::serve`]: plain HTTP only on loopback, graceful drain).
+/// ([`HttpApp::serve`]: plain HTTP only on loopback, graceful drain). In a
+/// server's `main`, pass [`shutdown_signal()`] so SIGTERM from `docker
+/// stop`, Kubernetes or systemd drains it like Ctrl-C:
+///
+/// ```ignore
+/// let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+/// orbic::serve(app(db, cache), listener, orbic::shutdown_signal()).await?;
+/// ```
 #[cfg(feature = "server")]
 pub async fn serve(
     app: OrbicApp,

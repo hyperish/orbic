@@ -28,7 +28,7 @@ pub mod testing;
 mod value;
 
 pub use config::{DATABASE_URL_ENV, OrbicConfig};
-pub use db::{Db, Dialect, Exec, Target, Tx};
+pub use db::{Db, Dialect, Exec, MIGRATION_LOCK_KEY, Target, Tx};
 #[cfg(feature = "codegen")]
 pub use describe::{Described, sql_type};
 #[doc(hidden)]

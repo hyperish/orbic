@@ -22,9 +22,12 @@ mod body;
 mod config;
 mod metrics;
 mod server;
+mod signal;
 pub use server::ServerListener;
+pub use signal::shutdown_signal;
 
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -43,7 +46,10 @@ use orbic_core::{
 };
 
 use crate::config::Cidr;
-pub use crate::config::{DEFAULT_MAX_BODY, DEFAULT_SESSION_COOKIE, HttpConfig};
+pub use crate::config::{
+    DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_MAX_BODY,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SESSION_COOKIE, HttpConfig,
+};
 
 /// The correlation ID header, in both directions. An unusable incoming value
 /// is replaced by a fresh ID.
@@ -115,6 +121,10 @@ struct Settings {
     metrics_from: Vec<Cidr>,
     cookie: String,
     shutdown_grace: Duration,
+    header_read_timeout: Option<Duration>,
+    body_read_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    max_connections: usize,
 }
 
 /// A pipeline behind HTTP.
@@ -185,6 +195,9 @@ impl HttpApp {
                 ));
             }
         }
+        if config.max_connections == 0 {
+            problems.push("max_connections: a server needs at least 1".into());
+        }
         if !problems.is_empty() {
             return Err(HttpError { problems });
         }
@@ -197,6 +210,10 @@ impl HttpApp {
                 metrics_from,
                 cookie: config.session_cookie,
                 shutdown_grace: config.shutdown_grace,
+                header_read_timeout: config.header_read_timeout,
+                body_read_timeout: config.body_read_timeout,
+                request_timeout: config.request_timeout,
+                max_connections: config.max_connections,
             },
             documents: Vec::new(),
             metrics: metrics::Metrics::default(),
@@ -311,8 +328,9 @@ impl HttpApp {
                     credential: self.credential(headers),
                     ..RequestMeta::default()
                 };
-                site.answer(&self.pipeline, parts, &meta, &id, &mut response_meta)
+                self.in_time(site.answer(&self.pipeline, parts, &meta, &id, &mut response_meta))
                     .await
+                    .and_then(|answer| answer)
             };
             let mut response = match result {
                 Ok(response) => response,
@@ -452,6 +470,7 @@ impl HttpApp {
             Ok(r) => r,
             Err(e) => return error(e, id),
         };
+        let fast = rail == Rail::Fast;
         let client_addr = if via_proxy {
             forwarded_for(headers, &self.settings.trusted).unwrap_or(peer)
         } else {
@@ -479,8 +498,21 @@ impl HttpApp {
                 server_fn,
             },
         };
-        let response = self.pipeline.dispatch(request).await;
-        self.respond(response)
+        match self.in_time(self.pipeline.dispatch(request)).await {
+            Ok(response) => self.respond(response),
+            Err(e) => error_body(&e.to_public().with_request_id(id.clone()), fast, None),
+        }
+    }
+
+    /// Runs `work` within the request timeout; dropping it on time-out
+    /// cancels the request.
+    pub(crate) async fn in_time<T>(&self, work: impl Future<Output = T>) -> Result<T, HyveError> {
+        match self.settings.request_timeout {
+            Some(limit) => tokio::time::timeout(limit, work)
+                .await
+                .map_err(|_| request_timeout(limit)),
+            None => Ok(work.await),
+        }
     }
 
     fn preflight(&self, headers: &HeaderMap, id: &RequestId) -> http::Response<Bytes> {
@@ -604,6 +636,17 @@ fn https_required() -> HyveError {
     HyveError::invalid_request(
         "HTTPS is required: terminate TLS at a trusted proxy that sets X-Forwarded-Proto",
     )
+}
+
+/// The request ran past [`HttpConfig::request_timeout`]: `503 timeout`, not
+/// retryable (the work may have partly happened).
+fn request_timeout(limit: Duration) -> HyveError {
+    hyve::api::errors::timeout(format!("the request did not finish within {limit:?}"))
+}
+
+/// The body did not arrive within [`HttpConfig::body_read_timeout`].
+pub(crate) fn body_timeout(limit: Duration) -> HyveError {
+    HyveError::invalid_request(format!("the request body did not arrive within {limit:?}"))
 }
 
 pub(crate) fn too_large(max: usize) -> HyveError {

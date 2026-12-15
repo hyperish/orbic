@@ -76,8 +76,13 @@ pub async fn run(opts: Options) -> Result<String, String> {
         let dialect = Dialect::parse(dialect).ok_or_else(|| {
             format!("[orbic] dialect = {dialect:?}: use \"postgres\" or \"sqlite\"")
         })?;
-        let migrations =
-            Migrations::from_dir(&root.join("migrations")).map_err(|e| e.message().to_owned())?;
+        // A workspace may have queries and no migrations/ (yet).
+        let dir = root.join("migrations");
+        let migrations = if dir.is_dir() {
+            Migrations::from_dir(&dir).map_err(|e| e.message().to_owned())?
+        } else {
+            Migrations::default()
+        };
         let engines = Engines::open(dialect, &migrations).await?;
         let mut failures = Vec::new();
         for (sql, sites) in &queries {
