@@ -3,14 +3,14 @@ name: CI
 on:
   workflow_call:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "release/**"]
   pull_request:
     branches: [main]
 
 env:
   # Use the sibling revisions exercised together in platform acceptance.
-  HYVE_REF: ffaebcd21812892b8b4acdb58820f2dc91fc1ff6
-  SERGE_REF: c07feb540eb8fce847ce25de7009209c3011a69e
+  HYVE_REF: 3eaf8fe2e3f4652887323a6b691b9e264daaa5ba
+  SERGE_REF: dcb47b01e4db43d7aa11d47a8bfc59da94b73b93
   CARGO_TERM_COLOR: always
   # Must match `rust-version` in Cargo.toml (hyperish/docs 05-development-rules.md §8).
   MSRV: "1.94"
