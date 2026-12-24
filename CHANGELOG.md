@@ -68,6 +68,18 @@ together. Entries that break existing users start with **Breaking:**.
   `unsafe` code: the single FFI call that makes the setting above.
   ([#14](https://github.com/hyperish/orbic/pull/14))
 
+## [0.1.5] - 2026-12-24
+
+Released together with hyve 0.1.5 and serge 0.1.5, as a hotfix on 0.1.4 from
+its own branch: nothing under Unreleased is in it.
+
+### Fixed
+
+- A project without a `Cargo.lock` resolves orbic again. orbic 0.1.4 requires
+  `serge-web-ssr` 0.1.4 for its `serge` feature, and that requires
+  `serde = "=1.0.229"`, which crates.io has yanked. orbic now requires
+  `serge-web-ssr` 0.1.5.
+
 ## [0.1.4] - 2026-12-06
 
 Released together with hyve 0.1.4 and serge 0.1.4.
@@ -251,7 +263,8 @@ published on 2026-11-25. They are the first implementation of Phase 1.
   `RouteSpec` and `HttpMethod` types for declaring routes, with no server.
   Licensed MIT OR Apache-2.0.
 
-[Unreleased]: https://github.com/hyperish/orbic/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/hyperish/orbic/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/hyperish/orbic/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/hyperish/orbic/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/hyperish/orbic/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hyperish/orbic/compare/v0.1.1...v0.1.2
