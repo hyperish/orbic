@@ -72,6 +72,13 @@ Phase 2 인수에서는 프록시의 HTTP/2 클라이언트와 HTTP/1.1 오리�
 - 종료 신호: 테스트 프로세스가 자기에게 SIGTERM을 보내면 리스너가 닫혀 새 연결(`/health`)이 거부되고, 실행 중인 요청이 끝난 뒤 `serve`가 돌아옵니다. SIGINT만 기다리던 방식에서는 SIGTERM이 테스트 프로세스를 끝냅니다. [SIGTERM 테스트](../crates/orbic/tests/shutdown.rs)
 - 마이그레이션: 별도 풀 네 개가 같은 DB에 동시에 `migrate`를 불러도 PostgreSQL(첫 마이그레이션에 `pg_sleep(0.3)`)과 SQLite 파일(쓰기 전에 느린 읽기) 모두 한 번씩만 적용됩니다. 잠금이 없으면 PostgreSQL은 중복 키, SQLite는 `database is locked`로 실패합니다. 다른 서버가 잠금을 쥔 동안 최신 상태의 서버는 기다리지 않고 시작하고, 적용할 마이그레이션이 있는 서버는 잠금이 풀린 뒤 적용합니다(매번 잠금을 잡던 첫 구현에서는 최신 서버도 기다려 실패). 없는 `migrations/`는 경로를 담은 오류이고, `migrations/` 없는 워크스페이스의 `Db::in_memory()`는 그대로 동작합니다. [동시 시작 테스트](../crates/orbic-db/tests/migrate.rs) · [디렉터리 테스트](../crates/orbic-db/src/migrate.rs)
 
+### 운영 기능 검증 (제안, 2026-12-25)
+
+항목마다 그 변경을 뺀 코드에서 테스트가 실패하는 것을 확인했습니다.
+
+- 패닉: 한 유지 연결에서 핸들러 두 개(글 메시지, 글이 아닌 값)와 가드가 차례로 패닉해도 각각 `requestId`를 담은 `500 internal_error`를 받고, 같은 연결이 다음 요청에 답하며, `/metrics`는 5xx 세 건과 처리 중 0건을 냅니다. 패닉 메시지는 응답에 없습니다. 고속 레일은 아카이브한 오류로, 인프로세스 호출은 같은 오류 값으로 받습니다. 패닉한 `POST`의 멱등 키는 풀려 같은 키의 재시도가 실행됩니다. 고치기 전에는 소켓 테스트가 "응답 없이 연결이 닫힘"으로, 나머지는 테스트까지 번진 패닉으로 실패했습니다. [패닉 테스트](../crates/orbic-tests/tests/panics.rs)
+- 페이지의 패닉: SSR 렌더러의 패닉은 `500` 봉투이고, 첫 청크를 보낸 뒤의 패닉은 마지막 청크 없이 끊긴 응답입니다. [페이지 테스트](../crates/orbic/tests/site.rs)
+
 ### 프리릴리스 기록
 
 - **`0.1.0-alpha.0` (2026-11-25)**: 태그 `v0.1.0-alpha.0`은 `8225d7a`입니다. `hyve` `0.1.0-alpha.0`이 배포된 뒤 패치 없이 레지스트리 기준으로 `cargo publish --workspace --dry-run`을 리허설했고, 공개 크레이트 10개를 의존 순서대로 crates.io에 배포했습니다. **확정의 실행 방식을 바꿈**: 사용자 결정으로 위 기준을 모두 채우기 전에 배포했습니다. **포크 검증**은 미완입니다. `quick_cache`·`sqlx`·`hyper`·`utoipa`는 포크 없이 고정 의존이며(`02-architecture.md` §3 실행 기록), 포크본이 없으므로 이 기준은 충족으로 보지 않습니다. PR을 거치지 않았기 때문에 `main`이 아닌 `feat/phase1`의 커밋에 태그했습니다. 레지스트리에서 받아 확인한 것은 둘입니다. `cargo install orbic-cli --version =0.1.0-alpha.0`이 설치되어 `hyve-orbic stages`가 `codegen`을 알립니다. 또 경로 없이 `hyve`·`orbic` `=0.1.0-alpha.0`에만 의존하는 새 크레이트(`hyve.toml`과 `migrations/` 포함)에서 `#[table]` 모델, `Db::in_memory()` 마이그레이션, `Valid<T>` 거부(`400`), `TestClient` 생성·목록 테스트가 통과합니다.

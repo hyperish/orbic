@@ -312,7 +312,7 @@ impl SergeHost {
                     Some((body, request, request_id)),
                     |state| async move {
                         let (mut body, request, id) = state?;
-                        let result = tokio::select! {v=body.next()=>v?,_=request.scope().cancellation().cancelled()=>Err(cancelled())};
+                        let result = tokio::select! {v=orbic_core::catch_panic(body.next())=>v.unwrap_or_else(|e| Some(Err(e)))?,_=request.scope().cancellation().cancelled()=>Err(cancelled())};
                         match result {
                             Ok(data) => Some((Ok(Frame::data(data)), Some((body, request, id)))),
                             Err(e) => {

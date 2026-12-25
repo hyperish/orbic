@@ -68,6 +68,18 @@ together. Entries that break existing users start with **Breaking:**.
   `unsafe` code: the single FFI call that makes the setting above.
   ([#14](https://github.com/hyperish/orbic/pull/14))
 
+### Fixed
+
+- A handler, guard or page that panics answers `500 internal_error` with the
+  request's ID, and the connection stays open. Before, the client got a closed
+  connection with no answer. The panic is logged to standard error with the
+  request ID, and its message never reaches the client. `TestClient` and
+  in-process calls now get the same `500` instead of the panic itself, so a
+  test that expected a handler's panic to reach it must check the status. A
+  server built with `panic = "abort"` still exits.
+- Errors a page hides from the client are logged like the API's, and their
+  envelope carries the `requestId`.
+
 ## [0.1.5] - 2026-12-24
 
 Released together with hyve 0.1.5 and serge 0.1.5, as a hotfix on 0.1.4 from

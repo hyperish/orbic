@@ -328,14 +328,17 @@ impl HttpApp {
                     credential: self.credential(headers),
                     ..RequestMeta::default()
                 };
-                self.in_time(site.answer(&self.pipeline, parts, &meta, &id, &mut response_meta))
+                // Pages do not go through the pipeline, which catches its own.
+                let answer = site.answer(&self.pipeline, parts, &meta, &id, &mut response_meta);
+                self.in_time(orbic_core::catch_panic(answer))
                     .await
-                    .and_then(|answer| answer)
+                    .and_then(|answer| answer.and_then(|answer| answer))
             };
             let mut response = match result {
                 Ok(response) => response,
                 Err(e) => {
-                    let response = error_body(&e.to_public(), false, response_meta.retry_after);
+                    let e = orbic_core::publish(e, &id);
+                    let response = error_body(&e, false, response_meta.retry_after);
                     if parts.method == HttpMethod::HEAD {
                         response.map(|_| full(Bytes::new()))
                     } else {

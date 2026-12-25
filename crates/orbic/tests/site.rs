@@ -58,6 +58,9 @@ impl SergeSsrHandler for Render {
     fn render(&self, request: SsrRequest) -> SsrFuture {
         *self.last.lock().unwrap() = Some(request.scope.clone());
         Box::pin(async move {
+            if request.query == "panic" {
+                panic!("the renderer knows hunter2");
+            }
             if request.path == "/redirect" {
                 return Ok(SsrResponse::Redirect {
                     location: if request.query == "bad" {
@@ -77,10 +80,16 @@ impl SergeSsrHandler for Render {
                 request.query,
                 request.request_id.as_str()
             ));
-            Ok(SsrResponse::Html {
-                status: 200,
-                body: Box::pin(stream::iter([Ok(chunk)]).chain(stream::pending())),
-            })
+            let body: SsrBody = if request.query == "cut" {
+                // Pending first, so that hyper sends what it has.
+                Box::pin(stream::iter([Ok(chunk)]).chain(stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    panic!("the stream knows hunter2")
+                })))
+            } else {
+                Box::pin(stream::iter([Ok(chunk)]).chain(stream::pending()))
+            };
+            Ok(SsrResponse::Html { status: 200, body })
         })
     }
 }
@@ -226,6 +235,48 @@ async fn guarded_files_atomic_reloads_and_disconnect_during_ssr() {
     tokio::time::timeout(Duration::from_secs(3), scope.cancellation().cancelled())
         .await
         .unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// `docs/03-adapters-and-pipeline.md` §1, 패닉: pages do not go through the
+/// pipeline, so the HTTP adapter catches for them.
+#[tokio::test]
+async fn a_panicking_page_is_a_500_and_a_panicking_stream_is_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let build = Ulid::new().to_string();
+    bundle(root.path(), &build, "first.js");
+    let render = Arc::new(Render {
+        id: build,
+        last: Arc::default(),
+    });
+    let policy = Policies::new().public("/").guard("/live", Signed);
+    let site = SergeHost::open(root.path(), policy, Some(render)).unwrap();
+    let http = orbic::http_app(OrbicApp::new().provide(site)).unwrap();
+    let pipeline = http.pipeline().clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, halt) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(http.serve(listener, async {
+        let _ = halt.await;
+    }));
+    let auth = "Authorization: Bearer local-session\r\nX-Request-Id: page-1\r\n";
+
+    let (code, head, body) = request(addr, "GET", "/live/3?panic", auth).await;
+    assert_eq!(code, 500, "{head}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(body.contains(r#""code":"internal_error""#), "{body}");
+    assert!(body.contains(r#""requestId":"page-1""#), "{body}");
+    assert!(!body.contains("hunter2"), "{body}");
+
+    // The head is out: the stream ends without its last (empty) chunk.
+    let (code, _, body) = request(addr, "GET", "/live/3?cut", auth).await;
+    assert_eq!(code, 200);
+    assert!(body.contains("reader /live/3 cut page-1"), "{body}");
+    assert!(!body.ends_with("0\r\n\r\n"), "{body}");
+
+    assert_eq!(request(addr, "GET", "/", "").await.0, 200);
+    assert_eq!(pipeline.in_flight(), 0);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

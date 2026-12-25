@@ -46,6 +46,13 @@
 - **종료 신호 (제안, 2026-12-08)**: `orbic::shutdown_signal()`(`orbic_adapter_http::shutdown_signal`)은 Unix에서 SIGINT(Ctrl-C)나 SIGTERM, 그 밖에서는 Ctrl-C가 오면 끝나는 퓨처입니다. `docker stop`, Kubernetes, systemd는 SIGTERM을 보내므로, 서버의 `main`은 `orbic::serve(app, listener, orbic::shutdown_signal())`로 위의 드레인을 받습니다. `tokio::signal::ctrl_c()`만 기다리면 SIGTERM의 기본 동작이 드레인 없이 프로세스를 끝냅니다. 처리기는 퓨처를 처음 폴링할 때가 아니라 함수를 부를 때 설치하므로, 서버가 뜨는 중에 온 신호도 놓치지 않습니다. Tokio 런타임 안에서 부릅니다. Windows 분기는 컴파일만 확인했습니다(`x86_64-pc-windows-gnu`). 운영체제가 처리기 설치를 거부하면 그 신호는 기본 동작(종료)을 유지하고, 퓨처는 그 신호로 끝나지 않습니다.
   - 강제 종료까지의 시간: 오케스트레이터는 SIGTERM 뒤 정해진 시간이 지나면 SIGKILL을 보냅니다(`docker stop` 10초, Kubernetes `terminationGracePeriodSeconds` 30초, systemd `TimeoutStopSec` 90초가 기본). 실행 중인 요청을 끝까지 드레인하려면 이 시간이 `shutdown_grace`에 취소 유예 1초를 더한 것보다 길어야 합니다. 기본값(유예 30초)이면 Docker는 `docker stop -t 35`나 Compose의 `stop_grace_period: 35s`, Kubernetes는 `terminationGracePeriodSeconds: 35` 이상입니다. 짧게 둘 수 없으면 `shutdown_grace`와 `request_timeout`을 함께 줄입니다.
   - `hyve` 템플릿이 생성하는 서버는 별도 변경에서 이 함수로 바꿉니다. [신호](../crates/orbic-adapter-http/src/signal.rs) · [SIGTERM 드레인 테스트](../crates/orbic/tests/shutdown.rs)
+- **패닉 (제안, 2026-12-25)**: 가드, 추출, 핸들러가 패닉하면 그 요청만 `500 internal_error`로 끝나고 연결과 서버는 계속 동작합니다. 0.1.5까지는 패닉이 연결의 작업을 끝내서 클라이언트는 응답 없이 끊긴 연결을 받았고(프록시 뒤에서는 `502`), `TestClient`와 인프로세스 호출에서는 패닉이 호출한 쪽으로 번졌습니다.
+  - 잡는 곳은 `orbic-core`의 요청 진입점입니다(`orbic_core::catch_panic`). 그래서 두 레일과 인프로세스 호출, `TestClient`가 같은 답을 받습니다. 패닉은 다른 내부 결함과 같은 `Internal` 오류가 되므로 재시도 가능으로 표시하지 않고, 응답에는 패닉 메시지가 나가지 않습니다.
+  - 기록: 표준 오류 출력에 두 줄이 남습니다. Rust의 패닉 훅이 파일과 줄 번호를 쓰고(orbic은 훅을 바꾸지 않음), `orbic-core`가 `requestId`와 함께 원문을 씁니다. 두 번째 줄은 가려지는 오류의 기존 기록 형식(`04-open-questions.md`, 로그)과 같습니다.
+  - 언와인드하면서 요청이 쥐고 있던 것이 풀립니다. 열린 트랜잭션은 롤백되고, 멱등 키는 풀려 다시 시도할 수 있고, 실행 중 요청 수는 줄어듭니다.
+  - 페이지(`serge`)는 파이프라인을 거치지 않으므로 `orbic-adapter-http`가 같은 함수로 잡습니다. 이때 페이지 요청의 가려진 오류도 이제 API처럼 원문을 표준 오류 출력에 남기고, 오류 봉투에 `requestId`를 싣습니다. 첫 바이트를 보낸 뒤 스트림이 패닉하면 상태 코드를 바꿀 수 없으므로, 스트림 오류와 같이 기록하고 응답을 끊습니다.
+  - 한계: 언와인드로 잡으므로 `panic = "abort"` 프로필로 빌드한 서버는 패닉에 프로세스가 끝납니다. 핸들러가 `tokio::spawn`한 작업의 패닉은 그 작업의 `JoinError`이며 요청의 패닉이 아닙니다.
+  - [구현](../crates/orbic-core/src/caught.rs) · [연결 유지·레일·멱등 키 테스트](../crates/orbic-tests/tests/panics.rs) · [페이지 테스트](../crates/orbic/tests/site.rs)
 
 <a id="http-origin"></a>
 

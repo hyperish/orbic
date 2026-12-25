@@ -9,7 +9,8 @@
 //! - [`Pipeline::dispatch`] takes a [`Request`] and returns a [`Response`]:
 //!   route matching (with the fast rail's function and schema checks), guards
 //!   in order, extraction and validation, the handler, and the public form of
-//!   errors. HTTP lives in `orbic-adapter-http`.
+//!   errors (a panic included, [`catch_panic`]). HTTP lives in
+//!   `orbic-adapter-http`.
 //! - `POST` routes reuse responses for a repeated `Idempotency-Key` through
 //!   the app's `orbic_cache::Cache`, after the guards; [`RateLimit`] counts
 //!   requests per [`Principal`] or client address.
@@ -34,6 +35,7 @@
 //! ```
 
 mod app;
+mod caught;
 #[cfg(feature = "jobs")]
 mod schedule;
 #[cfg(feature = "jobs")]
@@ -47,6 +49,7 @@ mod rate_limit;
 mod request;
 
 pub use app::{AdapterRequest, AssemblyError, Idle, OrbicApp, Pipeline, RouteInfo};
+pub use caught::{catch_panic, publish};
 pub use component::{BackendComponent, arg_json_name, component};
 pub use extract::{
     Extract, Params, ParamsFrom, Parts, RouteShape, decode_body, from_params, parse_query,

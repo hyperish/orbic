@@ -13,6 +13,7 @@ use hyve_api::{BoxFuture, ContextNeed, Method, ServerFnDescriptor, codes};
 use hyve_core::{HyveError, Scope};
 use orbic_cache::Cache;
 
+use crate::caught::{catch_panic, publish};
 use crate::component::{BackendComponent, Endpoint};
 use crate::extract::Parts;
 use crate::extract::RouteShape;
@@ -381,6 +382,7 @@ impl Pipeline {
     }
 
     /// Runs a request through routing, guards, extraction and the handler.
+    /// A panic in any of them is an `Internal` error, like any other fault.
     pub fn dispatch(&self, request: Request) -> BoxFuture<'static, Response> {
         let inner = self.inner.clone();
         Box::pin(async move { inner.dispatch(request).await })
@@ -608,7 +610,9 @@ impl Inner {
         let outcome = if self.state.accepting.load(Ordering::SeqCst) {
             self.state.in_flight.fetch_add(1, Ordering::SeqCst);
             let _counted = InFlight(&self.state);
-            self.run(req, &mut meta, &request_id).await
+            catch_panic(self.run(req, &mut meta, &request_id))
+                .await
+                .unwrap_or_else(Err)
         } else {
             Err(
                 HyveError::infra("service_unavailable", "the server is shutting down")
@@ -617,21 +621,7 @@ impl Inner {
         };
         Response {
             rail,
-            outcome: outcome.map_err(|e| {
-                let public = e.to_public();
-                // The original is about to be hidden; it survives only here
-                // (Phase 1 log, `docs/04-open-questions.md` decision 3).
-                if public.code() != e.code() || public.message() != e.message() {
-                    eprintln!(
-                        "orbic [{}] {:?} {}: {}",
-                        request_id.as_str(),
-                        e.kind(),
-                        e.code(),
-                        e.message()
-                    );
-                }
-                public.with_request_id(request_id.clone())
-            }),
+            outcome: outcome.map_err(|e| publish(e, &request_id)),
             request_id,
             meta,
         }
