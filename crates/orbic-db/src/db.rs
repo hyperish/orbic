@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::driver::{self, Text, Want};
 use crate::migrate::Migrations;
-use crate::pool::{PoolConfig, STARTUP_WAIT};
+use crate::pool::{DEFAULT_ACQUIRE_TIMEOUT, PoolConfig, STARTUP_WAIT};
 use crate::sql::Bind;
 use crate::table::Table;
 use crate::value::DbValue;
@@ -292,6 +292,7 @@ impl Db {
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(4)
+            .acquire_timeout(DEFAULT_ACQUIRE_TIMEOUT)
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
