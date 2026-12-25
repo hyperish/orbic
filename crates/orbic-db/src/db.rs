@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hyve_api::BoxFuture;
 use hyve_core::{Ctx, HyveError, HyveResult};
 use sqlx::postgres::{PgConnectOptions, PgPool, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
@@ -57,6 +58,50 @@ enum Pool {
 #[derive(Clone)]
 pub struct Db {
     pool: Pool,
+    ping: Ping,
+}
+
+type Ping = Arc<dyn Fn() -> BoxFuture<'static, HyveResult<()>> + Send + Sync>;
+
+/// [`Db::ping`] for `pool`, made where the pool is opened.
+///
+/// sqlx's generic code is compiled into the crate that runs it, which for an
+/// app's queries is the app. This and its two callers are generic or
+/// `#[inline]` so that the ping lands there too. As an `async fn` called from
+/// `orbic` (for `/health/ready`) it compiled a second copy of both drivers:
+/// 0.8 MB of a stripped release server.
+fn ping_through<DB>(pool: &sqlx::Pool<DB>, sql: &'static str) -> Ping
+where
+    DB: sqlx::Database,
+    for<'p> &'p sqlx::Pool<DB>: sqlx::Executor<'p, Database = DB>,
+{
+    let pool = pool.clone();
+    Arc::new(move || {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::Executor::execute(&pool, sql)
+                .await
+                .map(drop)
+                .map_err(driver::error)
+        })
+    })
+}
+
+#[inline]
+fn postgres(pool: PgPool) -> Db {
+    Db {
+        ping: ping_through(&pool, "SELECT 1"),
+        pool: Pool::Postgres(pool),
+    }
+}
+
+/// Reads a table, so that the file is read, not only the worker reached.
+#[inline]
+fn sqlite(pool: SqlitePool) -> Db {
+    Db {
+        ping: ping_through(&pool, "SELECT 1 FROM sqlite_schema LIMIT 1"),
+        pool: Pool::Sqlite(pool),
+    }
 }
 
 impl fmt::Debug for Db {
@@ -174,9 +219,9 @@ impl Db {
     /// always stays open.
     pub async fn connect_with(url: &str, config: PoolConfig) -> HyveResult<Db> {
         config.check()?;
-        let pool = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             let opts: PgConnectOptions = url.parse().map_err(driver::error)?;
-            Pool::Postgres(open(&config, opts).await?)
+            Ok(postgres(open(&config, opts).await?))
         } else if url.starts_with("sqlite:") {
             sqlite_setup();
             let opts: SqliteConnectOptions = url
@@ -191,13 +236,14 @@ impl Db {
             } else {
                 config
             };
-            Pool::Sqlite(open(&config, opts.row_buffer_size(SQLITE_ROW_BUFFER)).await?)
+            Ok(sqlite(
+                open(&config, opts.row_buffer_size(SQLITE_ROW_BUFFER)).await?,
+            ))
         } else {
-            return Err(HyveError::internal(format!(
+            Err(HyveError::internal(format!(
                 "unsupported database URL `{url}`; use `postgres://...` or `sqlite:...`"
-            )));
-        };
-        Ok(Db { pool })
+            )))
+        }
     }
 
     /// A fresh SQLite database in memory, separate from every other one, with
@@ -251,9 +297,7 @@ impl Db {
             .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
             .await
             .expect("Db::in_memory: SQLite in memory");
-        Db {
-            pool: Pool::Sqlite(pool),
-        }
+        sqlite(pool)
     }
 
     /// The dialect.
@@ -368,6 +412,23 @@ impl Db {
         match &self.pool {
             Pool::Postgres(p) => Some(p),
             Pool::Sqlite(_) => None,
+        }
+    }
+
+    /// Whether the database answers now: takes a connection like any query
+    /// and reads through it (on SQLite, from the file). Waits up to the
+    /// acquire timeout, so give it a deadline of its own.
+    pub async fn ping(&self) -> HyveResult<()> {
+        (self.ping)().await
+    }
+
+    /// Whether two handles share one pool.
+    pub fn ptr_eq(&self, other: &Db) -> bool {
+        match (&self.pool, &other.pool) {
+            // The options live in the shared pool.
+            (Pool::Sqlite(a), Pool::Sqlite(b)) => std::ptr::eq(a.options(), b.options()),
+            (Pool::Postgres(a), Pool::Postgres(b)) => std::ptr::eq(a.options(), b.options()),
+            _ => false,
         }
     }
 

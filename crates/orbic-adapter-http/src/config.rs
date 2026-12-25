@@ -31,6 +31,10 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// the common default limit of open files.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
+/// [`HttpConfig::ready_timeout`] unless set: 800 ms, so the answer names the
+/// cause before a Kubernetes probe gives up (1 s unless configured).
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_millis(800);
+
 /// HTTP adapter settings.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -44,6 +48,7 @@ pub struct HttpConfig {
     pub(crate) body_read_timeout: Option<Duration>,
     pub(crate) request_timeout: Option<Duration>,
     pub(crate) max_connections: usize,
+    pub(crate) ready_timeout: Duration,
 }
 
 impl Default for HttpConfig {
@@ -59,6 +64,7 @@ impl Default for HttpConfig {
             body_read_timeout: Some(DEFAULT_BODY_READ_TIMEOUT),
             request_timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
         }
     }
 }
@@ -140,6 +146,14 @@ impl HttpConfig {
     /// [`DEFAULT_MAX_CONNECTIONS`] unless set.
     pub fn max_connections(mut self, limit: usize) -> Self {
         self.max_connections = limit;
+        self
+    }
+
+    /// How long `/health/ready` waits for the database, a free connection
+    /// included, before it answers `503`. [`DEFAULT_READY_TIMEOUT`] unless
+    /// set.
+    pub fn ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
         self
     }
 }

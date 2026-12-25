@@ -37,6 +37,13 @@ together. Entries that break existing users start with **Breaking:**.
   `database_idle_timeout` (`"10m"`) and `database_max_lifetime` (`"30m"`), or
   `HYPERISH_ORBIC_DATABASE_MAX_CONNECTIONS` and so on. The last two take
   `"off"`. Values that cannot work are an error before connecting.
+- `GET /health/ready` says whether the server can work now: `200 ok`, or `503`
+  with `database unavailable` when a database the app provides does not answer
+  within 800 ms (`HttpConfig::ready_timeout`), or `shutting down`. Use it as
+  the readiness probe and `/health`, which is unchanged and ignores the
+  database, as the liveness probe, so an outage does not restart every
+  replica. The database is asked at most once a second. `Db::ping` does the
+  asking.
 
 ### Changed
 
@@ -47,6 +54,8 @@ together. Entries that break existing users start with **Breaking:**.
   `database_acquire_timeout = "30s"` for the old wait. Connecting at startup
   still waits 30 s for a database that is coming up. `OrbicConfig` has five
   new public fields, so a struct literal needs `..OrbicConfig::default()`.
+- **Breaking:** `/health/ready` is answered by the HTTP adapter, so an app with
+  a route there fails to build, as for `/health` and `/metrics`.
 - **Breaking:** HTTP requests have time limits by default: a request that
   takes over 30 s is cancelled and answered `503 timeout`, a body that takes
   over 60 s is answered `400`, a request head not read in 75 s closes the

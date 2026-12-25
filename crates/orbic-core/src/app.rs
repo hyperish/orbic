@@ -489,6 +489,24 @@ impl Pipeline {
         self.inner.top.get::<T>()
     }
 
+    /// Every `T` the app provides, at its root or in a component (a value
+    /// some routes see hides nothing here); each provided value once.
+    pub fn provided_anywhere<T: Send + Sync + 'static>(&self) -> Vec<hyve_core::Ctx<T>> {
+        let mut found: Vec<hyve_core::Ctx<T>> = Vec::new();
+        let scopes =
+            std::iter::once(&self.inner.top).chain(self.inner.routes.iter().map(|r| &r.scope));
+        for scope in scopes {
+            if let Some(value) = scope.get::<T>()
+                && !found
+                    .iter()
+                    .any(|f| Arc::ptr_eq(hyve_core::Ctx::arc(f), hyve_core::Ctx::arc(&value)))
+            {
+                found.push(value);
+            }
+        }
+        found
+    }
+
     /// Requests currently running.
     pub fn in_flight(&self) -> usize {
         self.inner.state.in_flight.load(Ordering::SeqCst)

@@ -94,11 +94,24 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 /// Assembles `app` and puts it behind the HTTP adapter, with its OpenAPI
-/// document when the app asked for one.
+/// document when the app asked for one. `/health/ready` checks every
+/// database the app provides, at its root or in a component.
 #[cfg(feature = "server")]
 pub fn http_app(app: OrbicApp) -> Result<HttpApp, BuildError> {
     let pipeline = app.build().map_err(BuildError::Assembly)?;
-    let http = HttpApp::new(pipeline).map_err(BuildError::Http)?;
+    let mut databases: Vec<Db> = Vec::new();
+    for db in pipeline.provided_anywhere::<Db>() {
+        if !databases.iter().any(|seen| seen.ptr_eq(&db)) {
+            databases.push((*db).clone());
+        }
+    }
+    let mut http = HttpApp::new(pipeline).map_err(BuildError::Http)?;
+    for db in databases {
+        http = http.ready_when("database", move || {
+            let db = db.clone();
+            async move { db.ping().await }
+        });
+    }
     orbic_openapi::attach(http).map_err(BuildError::Http)
 }
 

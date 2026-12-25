@@ -277,6 +277,11 @@ async fn a_panicking_page_is_a_500_and_a_panicking_stream_is_cut() {
 
     assert_eq!(request(addr, "GET", "/", "").await.0, 200);
     assert_eq!(pipeline.in_flight(), 0);
+    // The site leaves the probes to the adapter.
+    for probe in ["/health", "/health/ready"] {
+        let (code, _, body) = request(addr, "GET", probe, "").await;
+        assert_eq!((code, body.as_str()), (200, "ok"), "{probe}");
+    }
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

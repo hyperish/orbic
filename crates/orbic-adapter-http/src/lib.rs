@@ -4,9 +4,9 @@
 //! [`HttpApp::handle`] is the whole translation (HTTP request in, HTTP
 //! response out, no socket): rails, credentials, idempotency and rate-limit
 //! headers, status codes, the error envelope, CORS, security headers, size
-//! limits and the built-in `/health` and `/metrics`. [`HttpApp::serve`] only
-//! adds the socket, so `TestClient` (which calls `handle`) and a real server
-//! answer the same way.
+//! limits and the built-in `/health`, `/health/ready` and `/metrics`.
+//! [`HttpApp::serve`] only adds the socket, so `TestClient` (which calls
+//! `handle`) and a real server answer the same way.
 //!
 //! Header contract (`hyperish/docs` `03-api-protocol.md`):
 //! - in: `Content-Type` (`application/json`, or the fast rail's
@@ -21,6 +21,7 @@
 mod body;
 mod config;
 mod metrics;
+mod ready;
 mod server;
 mod signal;
 pub use server::ServerListener;
@@ -48,7 +49,8 @@ use orbic_core::{
 use crate::config::Cidr;
 pub use crate::config::{
     DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_MAX_BODY,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SESSION_COOKIE, HttpConfig,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_READY_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_SESSION_COOKIE, HttpConfig,
 };
 
 /// The correlation ID header, in both directions. An unusable incoming value
@@ -59,7 +61,11 @@ pub const HEADER_REQUEST_ID: &str = "x-request-id";
 pub const HEADER_CSRF: &str = "x-csrf-token";
 
 /// Paths the adapter answers itself; app routes there fail [`HttpApp::new`].
-pub const RESERVED_PATHS: [&str; 2] = ["/health", "/metrics"];
+pub const RESERVED_PATHS: [&str; 3] = ["/health", READY_PATH, "/metrics"];
+
+/// Whether this server can do its work now, the database included
+/// ([`HttpApp::ready_when`]); `/health` only says that it is up.
+const READY_PATH: &str = "/health/ready";
 
 /// `Retry-After` of retryable errors that did not set their own.
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
@@ -133,6 +139,7 @@ pub struct HttpApp {
     settings: Settings,
     documents: Vec<(String, &'static str, Bytes)>,
     metrics: metrics::Metrics,
+    ready: ready::Readiness,
     plaintext: bool,
 }
 
@@ -198,6 +205,9 @@ impl HttpApp {
         if config.max_connections == 0 {
             problems.push("max_connections: a server needs at least 1".into());
         }
+        if config.ready_timeout.is_zero() {
+            problems.push("ready_timeout: 0 would never be ready".into());
+        }
         if !problems.is_empty() {
             return Err(HttpError { problems });
         }
@@ -217,6 +227,7 @@ impl HttpApp {
             },
             documents: Vec::new(),
             metrics: metrics::Metrics::default(),
+            ready: ready::Readiness::new(config.ready_timeout),
             plaintext: false,
         })
     }
@@ -240,6 +251,23 @@ impl HttpApp {
         self.documents
             .push((path.to_owned(), content_type, body.into()));
         Ok(self)
+    }
+
+    /// Makes `/health/ready` depend on `check`, which must succeed within
+    /// [`HttpConfig::ready_timeout`]; `name` is what the answer says is
+    /// unavailable. Checks run one after another, at most once a second
+    /// whatever the number of probes. `orbic::serve` and `TestClient` add
+    /// one for every database the app provides.
+    pub fn ready_when<F>(
+        mut self,
+        name: &'static str,
+        check: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<(), HyveError>> + Send + 'static,
+    {
+        self.ready.add(name, Box::new(move || Box::pin(check())));
+        self
     }
 
     /// Accepts plain HTTP from any peer. Otherwise only requests a trusted
@@ -363,6 +391,9 @@ impl HttpApp {
             .and_then(|s| RequestId::parse(s).ok())
             .unwrap_or_default();
         let path = parts.uri.path();
+        if parts.method == HttpMethod::GET && path == READY_PATH {
+            return finish(self.readiness().await, &id, None);
+        }
         if parts.method == HttpMethod::GET
             && let Some(r) = self.builtin(path, headers, peer, &id)
         {
@@ -373,6 +404,21 @@ impl HttpApp {
         let response = finish(self.api(parts, body, peer, &id).await, &id, origin);
         timer.done(response.status());
         response
+    }
+
+    async fn readiness(&self) -> http::Response<Bytes> {
+        const TEXT: &str = "text/plain; charset=utf-8";
+        if !self.pipeline.is_accepting() {
+            return text(StatusCode::SERVICE_UNAVAILABLE, TEXT, "shutting down");
+        }
+        match self.ready.check().await {
+            None => text(StatusCode::OK, TEXT, "ok"),
+            Some(name) => text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                TEXT,
+                format!("{name} unavailable"),
+            ),
+        }
     }
 
     fn builtin(

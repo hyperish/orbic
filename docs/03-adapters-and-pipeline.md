@@ -53,6 +53,15 @@
   - 페이지(`serge`)는 파이프라인을 거치지 않으므로 `orbic-adapter-http`가 같은 함수로 잡습니다. 이때 페이지 요청의 가려진 오류도 이제 API처럼 원문을 표준 오류 출력에 남기고, 오류 봉투에 `requestId`를 싣습니다. 첫 바이트를 보낸 뒤 스트림이 패닉하면 상태 코드를 바꿀 수 없으므로, 스트림 오류와 같이 기록하고 응답을 끊습니다.
   - 한계: 언와인드로 잡으므로 `panic = "abort"` 프로필로 빌드한 서버는 패닉에 프로세스가 끝납니다. 핸들러가 `tokio::spawn`한 작업의 패닉은 그 작업의 `JoinError`이며 요청의 패닉이 아닙니다.
   - [구현](../crates/orbic-core/src/caught.rs) · [연결 유지·레일·멱등 키 테스트](../crates/orbic-tests/tests/panics.rs) · [페이지 테스트](../crates/orbic/tests/site.rs)
+- **준비 상태 (제안, 2026-12-25)**: `GET /health/ready`는 이 서버가 지금 요청을 처리할 수 있는지를 데이터베이스까지 확인해 답합니다. `GET /health`는 그대로이며(확정, `04-open-questions.md`) 데이터베이스를 보지 않습니다.
+  - 나누는 이유: 오케스트레이터는 생존 확인(liveness)이 실패하면 프로세스를 다시 시작하고, 준비 확인(readiness)이 실패하면 트래픽만 뺍니다. 데이터베이스 장애를 생존 확인에 넣으면 고칠 수 없는 문제로 모든 복제본이 다시 시작하고, 장애가 끝난 뒤 한꺼번에 연결합니다. 그래서 Kubernetes에서는 `livenessProbe`에 `/health`, `readinessProbe`에 `/health/ready`를 씁니다. 부하 분산기의 상태 확인에는 `/health/ready`를 씁니다.
+  - 응답: 준비됐으면 `200 text/plain` `ok`, 데이터베이스가 답하지 않으면 `503` `database unavailable`, 셧다운이 시작됐으면 데이터베이스를 보지 않고 `503` `shutting down`입니다. 원인은 응답에 싣지 않고, 상태가 바뀔 때만 표준 오류 출력에 한 줄로 남깁니다. `/health`처럼 앱 루트 경로이며 가드·봉투·CORS·HTTPS 요구를 적용하지 않고 메트릭에 세지 않습니다.
+  - 확인 방법: 풀에서 연결을 하나 받아 PostgreSQL은 `SELECT 1`, SQLite는 스키마 표를 읽습니다(파일을 실제로 읽음). 기한은 연결 대기를 포함해 800 ms(`HttpConfig::ready_timeout`)로, Kubernetes 프로브의 기본 제한 1초 안에 원인을 담은 답을 하기 위한 값입니다. 풀이 바닥나 그 안에 연결을 받지 못해도 준비되지 않은 것으로 답합니다. 그 서버는 다른 요청에도 연결을 줄 수 없기 때문입니다.
+  - 인증 없이 열려 있으므로 확인은 한 번에 하나만 하고, 결과를 1초 동안 함께 씁니다. 그래서 요청이 아무리 많아도 데이터베이스에는 초당 한 번까지만 묻습니다.
+  - 대상: `orbic::serve`와 `TestClient`가 앱에 `provide`된 모든 `Db`를 찾아 확인합니다. 루트가 아니라 컴포넌트에 준 것도 포함하고, 같은 풀은 한 번만 봅니다. `Db`가 없는 앱은 요청을 받는 중이면 준비된 것입니다. `HttpApp`을 직접 만들면 `HttpApp::ready_when(이름, 확인)`으로 더합니다. 어댑터는 데이터베이스를 모르고 확인 함수만 받습니다. Redis/Valkey, 객체 저장소 같은 다른 의존은 확인하지 않습니다.
+  - `orbic-msa`의 서비스 클라이언트는 전처럼 `/health`를 확인합니다. 데이터베이스 장애로 모든 복제본을 후보에서 빼면, 데이터베이스를 쓰지 않는 호출까지 실패하기 때문입니다.
+  - 앱 라우트가 `/health/ready`와 겹치면 `/health`와 같이 HTTP 앱을 만들 때 실패합니다.
+  - [구현](../crates/orbic-adapter-http/src/ready.rs) · [데이터베이스 장애 테스트](../crates/orbic-tests/tests/readiness.rs)
 
 <a id="http-origin"></a>
 
