@@ -27,6 +27,8 @@ storage-s3 = ["storage", "orbic-storage/s3"]
 jobs = ["server", "dep:orbic-jobs"]
 ## Durable realtime rooms over WebTransport and WebSocket.
 realtime = ["server", "dep:orbic-realtime"]
+## Send request spans to an OpenTelemetry collector (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+otlp = ["server", "dep:orbic-otlp"]
 ## Service discovery, traced RPC and transactional service events.
 msa = ["server", "dep:orbic-msa"]
 ## Send configured email and push notifications and receive signed webhooks.
@@ -61,6 +63,7 @@ orbic-msa = { workspace = true, optional = true }
 orbic-notify = { workspace = true, optional = true }
 orbic-macros.workspace = true
 orbic-openapi = { workspace = true, optional = true }
+orbic-otlp = { workspace = true, optional = true }
 orbic-realtime = { workspace = true, optional = true }
 orbic-storage = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["macros", "net"] }
@@ -72,7 +75,7 @@ reqwest.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
-tokio = { workspace=true,features=["io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "process", "sync", "time"] }
 
 [lints]
 workspace = true

@@ -44,7 +44,7 @@ pub use crate::testing::{TestClient, TestRequest, TestResponse};
 #[cfg(feature = "server")]
 pub use orbic_adapter_http::{HttpApp, HttpConfig, HttpError, ServerListener, shutdown_signal};
 #[cfg(feature = "server")]
-pub use orbic_auth::{AuthConfig, AuthGuard, Client, SessionUser, SignedIn};
+pub use orbic_auth::{AuthConfig, AuthGuard, Client, DbSessions, SessionUser, SignedIn};
 #[cfg(feature = "server")]
 pub use orbic_cache::{Cache, CacheOpts};
 /// Timing for [`BackendComponent::scheduled`]: a fixed interval or a UTC cron.
@@ -56,7 +56,7 @@ pub use orbic_core::{
     component,
 };
 #[cfg(feature = "server")]
-pub use orbic_db::{Db, Migrations, OrbicConfig, Tx};
+pub use orbic_db::{Db, Migrations, OrbicConfig, PoolConfig, Tx};
 #[cfg(feature = "jobs")]
 pub use orbic_jobs as jobs;
 #[cfg(feature = "msa")]
@@ -65,6 +65,8 @@ pub use orbic_msa as msa;
 pub use orbic_notify as notify;
 #[cfg(feature = "server")]
 pub use orbic_openapi::{OpenApiExt, OpenApiInfo};
+#[cfg(feature = "otlp")]
+pub use orbic_otlp::Otlp;
 #[cfg(feature = "realtime")]
 pub use orbic_realtime::{self as realtime, RoomExt};
 #[cfg(feature = "storage")]
@@ -94,11 +96,24 @@ impl std::fmt::Display for BuildError {
 impl std::error::Error for BuildError {}
 
 /// Assembles `app` and puts it behind the HTTP adapter, with its OpenAPI
-/// document when the app asked for one.
+/// document when the app asked for one. `/health/ready` checks every
+/// database the app provides, at its root or in a component.
 #[cfg(feature = "server")]
 pub fn http_app(app: OrbicApp) -> Result<HttpApp, BuildError> {
     let pipeline = app.build().map_err(BuildError::Assembly)?;
-    let http = HttpApp::new(pipeline).map_err(BuildError::Http)?;
+    let mut databases: Vec<Db> = Vec::new();
+    for db in pipeline.provided_anywhere::<Db>() {
+        if !databases.iter().any(|seen| seen.ptr_eq(&db)) {
+            databases.push((*db).clone());
+        }
+    }
+    let mut http = HttpApp::new(pipeline).map_err(BuildError::Http)?;
+    for db in databases {
+        http = http.ready_when("database", move || {
+            let db = db.clone();
+            async move { db.ping().await }
+        });
+    }
     orbic_openapi::attach(http).map_err(BuildError::Http)
 }
 
@@ -120,8 +135,29 @@ pub fn openapi_json(app: OrbicApp) -> Result<String, BuildError> {
 /// let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
 /// orbic::serve(app(db, cache), listener, orbic::shutdown_signal()).await?;
 /// ```
+///
+/// With the `otlp` feature, request spans go to the OpenTelemetry collector
+/// that `OTEL_EXPORTER_OTLP_ENDPOINT` names, unless the app provides a
+/// `Tracer` itself. Without that variable the feature does nothing.
 #[cfg(feature = "server")]
 pub async fn serve(
+    app: OrbicApp,
+    listener: impl ServerListener,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()> {
+    #[cfg(feature = "otlp")]
+    if !app.provides::<hyve::trace::Tracer>()
+        && let Some(otlp) = Otlp::from_env().map_err(std::io::Error::other)?
+    {
+        let served = run(app.provide(otlp.tracer()), listener, shutdown).await;
+        otlp.shutdown().await;
+        return served;
+    }
+    run(app, listener, shutdown).await
+}
+
+#[cfg(feature = "server")]
+async fn run(
     app: OrbicApp,
     listener: impl ServerListener,
     shutdown: impl std::future::Future<Output = ()>,

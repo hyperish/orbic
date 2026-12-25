@@ -2,6 +2,7 @@
 //! always go to the authoritative store, including on cache hits.
 
 use crate::{Begin, Cache, IdempotencyKey, RateDecision, Reservation};
+use hyve_api::BoxFuture;
 use hyve_core::{HyveError, HyveResult};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,45 @@ pub struct SessionWrite {
     pub value: Vec<u8>,
     /// How long this record can be used.
     pub ttl: Duration,
+}
+
+/// A live session record.
+pub struct StoredSession {
+    /// Private encoded session data.
+    pub value: Vec<u8>,
+    /// The family it is revoked with.
+    pub family: String,
+    /// How long it stays valid without use, from a store where extending it
+    /// is worth avoiding.
+    pub expires_in: Option<Duration>,
+}
+
+/// A store for sessions in place of this process or Redis
+/// ([`Cache::with_sessions`]), with the rules of the methods of [`Cache`]
+/// that call it. A failure is an error, never a missing session.
+pub trait SessionBackend: Send + Sync {
+    /// [`Cache::create_sessions`] without `expected`, and
+    /// [`Cache::rotate_sessions`] with the key and value it expects.
+    fn write<'a>(
+        &'a self,
+        family: &'a str,
+        records: &'a [SessionWrite],
+        expected: Option<(&'a str, &'a [u8])>,
+    ) -> BoxFuture<'a, HyveResult<bool>>;
+
+    /// [`Cache::session`].
+    fn read<'a>(&'a self, key: &'a str) -> BoxFuture<'a, HyveResult<Option<StoredSession>>>;
+
+    /// [`Cache::renew_session`].
+    fn renew<'a>(
+        &'a self,
+        key: &'a str,
+        family: &'a str,
+        ttl: Duration,
+    ) -> BoxFuture<'a, HyveResult<bool>>;
+
+    /// [`Cache::revoke_sessions`].
+    fn revoke<'a>(&'a self, family: &'a str) -> BoxFuture<'a, HyveResult<()>>;
 }
 
 /// The idempotency gate for an encoded request outcome.
@@ -56,6 +96,9 @@ impl RequestReservation {
 impl Cache {
     /// Stores all credentials for a sign-in as one operation.
     pub async fn create_sessions(&self, family: &str, records: &[SessionWrite]) -> HyveResult<()> {
+        if let Some(store) = self.backend() {
+            return store.write(family, records, None).await.map(drop);
+        }
         #[cfg(feature = "redis")]
         if let Some(remote) = self.redis() {
             return remote
@@ -69,15 +112,32 @@ impl Cache {
 
     /// Reads the data and family of a live credential together.
     pub async fn session_record(&self, key: &str) -> HyveResult<Option<(Vec<u8>, String)>> {
-        #[cfg(feature = "redis")]
-        if let Some(remote) = self.redis() {
-            return remote.session(key).await;
+        let session = self.session(key).await?;
+        Ok(session.map(|s| (s.value, s.family)))
+    }
+
+    /// Reads a live credential.
+    pub async fn session(&self, key: &str) -> HyveResult<Option<StoredSession>> {
+        if let Some(store) = self.backend() {
+            return store.read(key).await;
         }
-        Ok(self.sessions().record(key))
+        #[cfg(feature = "redis")]
+        let record = match self.redis() {
+            Some(remote) => remote.session(key).await?,
+            None => self.sessions().record(key),
+        };
+        #[cfg(not(feature = "redis"))]
+        let record = self.sessions().record(key);
+        Ok(record.map(|(value, family)| StoredSession {
+            value,
+            family,
+            expires_in: None,
+        }))
     }
 
     /// Rotates a refresh credential only if it still contains the expected
-    /// live record. A concurrent replay revokes the entire family.
+    /// live record; `records` replaces it and adds the new ones. A concurrent
+    /// replay revokes the entire family.
     pub async fn rotate_sessions(
         &self,
         family: &str,
@@ -85,6 +145,9 @@ impl Cache {
         expected: &[u8],
         records: &[SessionWrite],
     ) -> HyveResult<bool> {
+        if let Some(store) = self.backend() {
+            return store.write(family, records, Some((key, expected))).await;
+        }
         #[cfg(feature = "redis")]
         if let Some(remote) = self.redis() {
             return remote
@@ -98,6 +161,9 @@ impl Cache {
 
     /// Extends a currently live credential in its family.
     pub async fn renew_session(&self, key: &str, family: &str, ttl: Duration) -> HyveResult<bool> {
+        if let Some(store) = self.backend() {
+            return store.renew(key, family, ttl).await;
+        }
         #[cfg(feature = "redis")]
         if let Some(remote) = self.redis() {
             return remote.renew(key, family, ttl).await;
@@ -108,6 +174,9 @@ impl Cache {
 
     /// Revokes all live credentials belonging to the family.
     pub async fn revoke_sessions(&self, family: &str) -> HyveResult<()> {
+        if let Some(store) = self.backend() {
+            return store.revoke(family).await;
+        }
         #[cfg(feature = "redis")]
         if let Some(remote) = self.redis() {
             return remote.revoke(family).await;

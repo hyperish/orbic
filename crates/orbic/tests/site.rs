@@ -58,6 +58,9 @@ impl SergeSsrHandler for Render {
     fn render(&self, request: SsrRequest) -> SsrFuture {
         *self.last.lock().unwrap() = Some(request.scope.clone());
         Box::pin(async move {
+            if request.query == "panic" {
+                panic!("the renderer knows hunter2");
+            }
             if request.path == "/redirect" {
                 return Ok(SsrResponse::Redirect {
                     location: if request.query == "bad" {
@@ -77,10 +80,16 @@ impl SergeSsrHandler for Render {
                 request.query,
                 request.request_id.as_str()
             ));
-            Ok(SsrResponse::Html {
-                status: 200,
-                body: Box::pin(stream::iter([Ok(chunk)]).chain(stream::pending())),
-            })
+            let body: SsrBody = if request.query == "cut" {
+                // Pending first, so that hyper sends what it has.
+                Box::pin(stream::iter([Ok(chunk)]).chain(stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    panic!("the stream knows hunter2")
+                })))
+            } else {
+                Box::pin(stream::iter([Ok(chunk)]).chain(stream::pending()))
+            };
+            Ok(SsrResponse::Html { status: 200, body })
         })
     }
 }
@@ -228,4 +237,147 @@ async fn guarded_files_atomic_reloads_and_disconnect_during_ssr() {
         .unwrap();
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+/// `docs/03-adapters-and-pipeline.md` §1, 패닉: pages do not go through the
+/// pipeline, so the HTTP adapter catches for them.
+#[tokio::test]
+async fn a_panicking_page_is_a_500_and_a_panicking_stream_is_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let build = Ulid::new().to_string();
+    bundle(root.path(), &build, "first.js");
+    let render = Arc::new(Render {
+        id: build,
+        last: Arc::default(),
+    });
+    let policy = Policies::new().public("/").guard("/live", Signed);
+    let site = SergeHost::open(root.path(), policy, Some(render)).unwrap();
+    let http = orbic::http_app(OrbicApp::new().provide(site)).unwrap();
+    let pipeline = http.pipeline().clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, halt) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(http.serve(listener, async {
+        let _ = halt.await;
+    }));
+    let auth = "Authorization: Bearer local-session\r\nX-Request-Id: page-1\r\n";
+
+    let (code, head, body) = request(addr, "GET", "/live/3?panic", auth).await;
+    assert_eq!(code, 500, "{head}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(body.contains(r#""code":"internal_error""#), "{body}");
+    assert!(body.contains(r#""requestId":"page-1""#), "{body}");
+    assert!(!body.contains("hunter2"), "{body}");
+
+    // The head is out: the stream ends without its last (empty) chunk.
+    let (code, _, body) = request(addr, "GET", "/live/3?cut", auth).await;
+    assert_eq!(code, 200);
+    assert!(body.contains("reader /live/3 cut page-1"), "{body}");
+    assert!(!body.ends_with("0\r\n\r\n"), "{body}");
+
+    assert_eq!(request(addr, "GET", "/", "").await.0, 200);
+    assert_eq!(pipeline.in_flight(), 0);
+    // The site leaves the probes to the adapter.
+    for probe in ["/health", "/health/ready"] {
+        let (code, _, body) = request(addr, "GET", probe, "").await;
+        assert_eq!((code, body.as_str()), (200, "ok"), "{probe}");
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// `docs/03-adapters-and-pipeline.md` §1, 요청 추적: a page request has the
+/// same span as an API one, and a child that lasts as long as its stream.
+#[tokio::test]
+async fn a_page_continues_the_callers_trace() {
+    use hyve::trace::{Kind, Record, TraceContext, Tracer};
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let auth = format!(
+        "traceparent: 00-{TRACE}-00f067aa0ba902b7-01\r\nAuthorization: Bearer local-session\r\n"
+    );
+
+    let start = async |tracer: Option<Tracer>| {
+        let root = tempfile::tempdir().unwrap();
+        let build = Ulid::new().to_string();
+        bundle(root.path(), &build, "first.js");
+        let last = Arc::new(Mutex::new(None));
+        let render = Arc::new(Render {
+            id: build,
+            last: last.clone(),
+        });
+        let policy = Policies::new().public("/").guard("/live", Signed);
+        let site = SergeHost::open(root.path(), policy, Some(render)).unwrap();
+        let mut app = OrbicApp::new().provide(site);
+        if let Some(tracer) = tracer {
+            app = app.provide(tracer);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(orbic::serve(app, listener, std::future::pending()));
+        (addr, last, server)
+    };
+
+    // Without a tracer the trace still reaches what the page calls.
+    let (addr, last, server) = start(None).await;
+    let stream = open(addr, "GET", "/live/3", &auth).await;
+    let scope = loop {
+        // While the page streams: afterwards its scope is empty.
+        if let Some(scope) = last.lock().unwrap().clone() {
+            break scope;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let context = scope.get::<TraceContext>().unwrap();
+    assert_eq!(context.trace_id.to_string(), TRACE);
+    drop(stream);
+    server.abort();
+
+    let records: Arc<Mutex<Vec<Record>>> = Arc::default();
+    let sink = records.clone();
+    let tracer = Tracer::new(move |r| sink.lock().unwrap().push(r));
+    let (addr, _, server) = start(Some(tracer)).await;
+    let take = || std::mem::take(&mut *records.lock().unwrap());
+    let stream = open(addr, "GET", "/live/3", &auth).await;
+    let mut seen = Vec::new();
+    while !seen.iter().any(|r: &Record| r.kind == Kind::Close) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        seen.append(&mut take());
+    }
+    let names: Vec<_> = seen.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "GET /live/{id}",
+            "/live/{id}",
+            "http.server.request.duration",
+            "GET /live/{id}"
+        ]
+    );
+    let (of_request, of_page) = (&seen[0].context, &seen[1].context);
+    assert_eq!(of_request.trace_id.to_string(), TRACE);
+    assert_eq!(of_page.trace_id, of_request.trace_id);
+    assert_eq!(of_page.parent, Some(of_request.span_id));
+    drop(stream);
+    while take().iter().all(|r| r.kind != Kind::Close) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Everything the site answers, by its route.
+    for (path, name, status) in [
+        (format!("/assets/{DIGEST}/first.js"), "GET /assets", 200),
+        ("/missing".to_owned(), "GET", 404),
+        ("/live/3".to_owned(), "GET /live/{id}", 401),
+        ("/redirect?panic".to_owned(), "GET /redirect", 500),
+    ] {
+        assert_eq!(request(addr, "GET", &path, "").await.0, status, "{path}");
+        let records = take();
+        let outcome = (records.iter())
+            .find(|r| matches!(r.kind, Kind::Gauge(_)))
+            .unwrap();
+        assert_eq!(records[0].name, name, "{path}");
+        let fields = format!("{:?}", outcome.fields);
+        assert!(fields.contains(&format!("Int({status})")), "{fields}");
+        assert_eq!(fields.contains("error.type"), status == 500, "{fields}");
+    }
+    server.abort();
 }

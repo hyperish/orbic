@@ -17,7 +17,9 @@ mod redis;
 mod session;
 mod ttl;
 
-pub use authority::{RequestBegin, RequestReservation, SessionWrite};
+pub use authority::{
+    RequestBegin, RequestReservation, SessionBackend, SessionWrite, StoredSession,
+};
 pub use cache::{Cache, CacheOpts, DEFAULT_CAPACITY};
 pub use clock::{Clock, ManualClock};
 pub use idempotency::{

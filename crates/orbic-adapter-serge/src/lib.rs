@@ -175,6 +175,21 @@ impl SergeHost {
             .any(|p| under(path, p))
     }
 
+    /// The pattern that answers `path`, for traces. Every asset is `/assets`:
+    /// file names change with each build.
+    pub fn route_pattern(&self, path: &str) -> Option<String> {
+        if under(path, "/assets") {
+            return Some("/assets".to_owned());
+        }
+        let state = self.mounted.read().unwrap_or_else(|e| e.into_inner());
+        let data = &state.current.data;
+        let i = data
+            .patterns
+            .iter()
+            .position(|p| p.matches(path).is_some())?;
+        Some(data.manifest.routes[i].pattern().to_owned())
+    }
+
     /// Answers a request using authorization metadata decoded by the HTTP adapter.
     pub async fn answer(
         &self,
@@ -219,7 +234,7 @@ impl SergeHost {
         if method != Method::GET && method != Method::HEAD {
             return Ok(wrong_method());
         }
-        let request = pipeline.adapter_request(id.clone(), route.pattern())?;
+        let request = pipeline.adapter_request(id.clone(), route.pattern(), meta.trace_parent)?;
         let scope = request.scope();
         let declared = self
             .policy
@@ -312,7 +327,7 @@ impl SergeHost {
                     Some((body, request, request_id)),
                     |state| async move {
                         let (mut body, request, id) = state?;
-                        let result = tokio::select! {v=body.next()=>v?,_=request.scope().cancellation().cancelled()=>Err(cancelled())};
+                        let result = tokio::select! {v=orbic_core::catch_panic(body.next())=>v.unwrap_or_else(|e| Some(Err(e)))?,_=request.scope().cancellation().cancelled()=>Err(cancelled())};
                         match result {
                             Ok(data) => Some((Ok(Frame::data(data)), Some((body, request, id)))),
                             Err(e) => {

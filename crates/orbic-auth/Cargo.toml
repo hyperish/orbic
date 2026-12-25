@@ -13,6 +13,7 @@ getrandom.workspace = true
 hyve.workspace = true
 orbic-cache.workspace = true
 orbic-core.workspace = true
+orbic-db.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 

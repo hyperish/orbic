@@ -31,8 +31,58 @@ together. Entries that break existing users start with **Breaking:**.
   it does on Ctrl-C.
   ([#21](https://github.com/hyperish/orbic/pull/21))
 
+- Pool settings: `Db::connect_with(url, PoolConfig)`, and for
+  `Db::from_config` the `[orbic]` keys `database_max_connections` (10),
+  `database_min_connections` (0), `database_acquire_timeout` (`"5s"`),
+  `database_idle_timeout` (`"10m"`) and `database_max_lifetime` (`"30m"`), or
+  `HYPERISH_ORBIC_DATABASE_MAX_CONNECTIONS` and so on. The last two take
+  `"off"`. Values that cannot work are an error before connecting.
+- `GET /health/ready` says whether the server can work now: `200 ok`, or `503`
+  with `database unavailable` when a database the app provides does not answer
+  within 800 ms (`HttpConfig::ready_timeout`), or `shutting down`. Use it as
+  the readiness probe and `/health`, which is unchanged and ignores the
+  database, as the liveness probe, so an outage does not restart every
+  replica. The database is asked at most once a second. `Db::ping` does the
+  asking.
+- Every HTTP request has one span with its route, status and duration when the
+  app provides a `hyve::trace::Tracer` at its root, also when no handler ran
+  (`404`, `405`, `413`, `503 timeout`) or the client left. The outcome is a
+  `http.server.request.duration` record before the span closes. Pages now
+  continue the caller's `traceparent`, as API requests did.
+- Feature `otlp` (off by default): `orbic::serve` sends those spans to an
+  OpenTelemetry collector over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+  set. It reads the other standard `OTEL_*` variables too. It sends
+  every trace the caller did not leave out (`parentbased_always_on`), and
+  refuses to start when `OTEL_TRACES_SAMPLER` asks for fewer or for others. Without the feature nothing is compiled in, and without the
+  variable nothing runs.
+- `DbSessions` keeps sessions in the app's PostgreSQL or SQLite, so they
+  outlive a restart and are shared by the servers on one database:
+  `Cache::in_memory().with_sessions(DbSessions::new(&db).await?)`. It creates
+  the table `orbic_sessions` when it is missing. The default is still the
+  process. Idempotency keys and `RateLimit` stay in the process or Redis.
+  Sign in after a `db.tx` has ended, not inside it.
+  Tests of such an app sign in with `TestClient::as_user_async`.
+
 ### Changed
 
+- **Breaking:** A query or transaction waits 5 s for a free connection, not
+  30 s, and then fails with the same retryable `service_unavailable` as
+  before. 30 s was also the request timeout, so an exhausted pool answered
+  `503 timeout`, which a client must not retry. Set
+  `database_acquire_timeout = "30s"` for the old wait. Connecting at startup
+  still waits 30 s for a database that is coming up. `OrbicConfig` has five
+  new public fields, so a struct literal needs `..OrbicConfig::default()`.
+- **Breaking:** A stored session remembers the shape of the app's
+  `SessionUser`, and one written for another shape is `401`, not misread or a
+  `500`. Sessions that 0.1.5 left in Redis therefore end with this upgrade:
+  users sign in once more.
+- **Breaking:** With a `Tracer` at the app's root, an HTTP request's span is
+  named `GET /v1/projects/{id}`, not `/v1/projects/{id}`, and has one more
+  record. `RequestMeta` has a new public field, `span`, so a struct literal
+  needs `..RequestMeta::default()`, and `Pipeline::adapter_request` takes the
+  caller's trace.
+- **Breaking:** `/health/ready` is answered by the HTTP adapter, so an app with
+  a route there fails to build, as for `/health` and `/metrics`.
 - **Breaking:** HTTP requests have time limits by default: a request that
   takes over 30 s is cancelled and answered `503 timeout`, a body that takes
   over 60 s is answered `400`, a request head not read in 75 s closes the
@@ -67,6 +117,21 @@ together. Entries that break existing users start with **Breaking:**.
   0.9.1 already requires (`>=0.30.1, <0.41.0`), and contains orbic's first
   `unsafe` code: the single FFI call that makes the setting above.
   ([#14](https://github.com/hyperish/orbic/pull/14))
+
+### Fixed
+
+- A handler, guard or page that panics answers `500 internal_error` with the
+  request's ID, and the connection stays open. Before, the client got a closed
+  connection with no answer. The panic is logged to standard error with the
+  request ID, and its message never reaches the client. `TestClient` and
+  in-process calls now get the same `500` instead of the panic itself, so a
+  test that expected a handler's panic to reach it must check the status. A
+  server built with `panic = "abort"` still exits.
+- `Db::connect("sqlite::memory:")` keeps its data. The pool closed its last
+  connection after 10 idle minutes, or 30 minutes in all, and the database
+  went with it.
+- Errors a page hides from the client are logged like the API's, and their
+  envelope carries the `requestId`.
 
 ## [0.1.5] - 2026-12-24
 

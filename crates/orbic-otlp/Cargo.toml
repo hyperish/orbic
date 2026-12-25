@@ -1,0 +1,26 @@
+[package]
+name = "orbic-otlp"
+description = "Opt-in OpenTelemetry (OTLP/HTTP) export of Orbic's request spans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+hyve.workspace = true
+opentelemetry.workspace = true
+opentelemetry-http.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+opentelemetry-proto.workspace = true
+prost.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

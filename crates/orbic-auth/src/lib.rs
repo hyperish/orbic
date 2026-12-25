@@ -7,8 +7,8 @@
 //! - Web clients get the session in an `HttpOnly` cookie and a CSRF token in
 //!   the body, echoed as `X-CSRF-Token` on `POST`/`PATCH`/`DELETE`; native
 //!   and CLI clients get a Bearer token and a refresh token.
-//! - Credentials are 256-bit CSPRNG values; the store (`Cache::sessions`,
-//!   the authoritative in-process store) keeps only their SHA-256. Every
+//! - Credentials are 256-bit CSPRNG values; the store (the process, Redis or
+//!   the app's database with [`DbSessions`]) keeps only their SHA-256. Every
 //!   request looks the session up, so revocation applies to the next request.
 //! - Refresh tokens are single use; presenting a used one revokes the whole
 //!   family. Revoking a session revokes its refresh tokens.
@@ -16,7 +16,9 @@
 //! Login, logout and session routes are the app's; they call [`sign_in`],
 //! [`sign_out`], [`refresh`] and [`current`].
 
+mod store;
 mod token;
+pub use store::DbSessions;
 pub use token::{key as credential_hash, new as random_credential};
 
 use std::marker::PhantomData;
@@ -25,7 +27,7 @@ use std::time::Duration;
 
 use hyve::api::{BoxFuture, ContextNeed, Method, Wire};
 use hyve::prelude::*;
-use hyve::serde::Binary as _;
+use hyve::serde::{FORMAT_FINGERPRINT, Fingerprint, mix};
 use orbic_cache::{Cache, SessionWrite};
 use orbic_core::{
     Credential, CredentialSlot, CredentialUpdate, Guard, GuardCtx, GuardShape, Principal,
@@ -134,6 +136,30 @@ fn config(scope: &Scope) -> AuthConfig {
     scope.get::<AuthConfig>().map(|c| *c).unwrap_or_default()
 }
 
+/// What a stored record was written as. Shared stores outlive a deployment,
+/// and the bytes of a `SessionUser` that has changed since could be read as
+/// something else.
+const fn format<U: Fingerprint, R: Fingerprint>() -> u64 {
+    mix(FORMAT_FINGERPRINT, mix(R::FINGERPRINT, U::FINGERPRINT))
+}
+
+fn seal<U: SessionUser, R: Wire>(record: &R) -> HyveResult<Vec<u8>> {
+    let mut bytes = format::<U, R>().to_le_bytes().to_vec();
+    bytes.extend_from_slice(&record.to_binary()?.into_vec());
+    Ok(bytes)
+}
+
+/// The record, or `None` if it was written as something else: the user has
+/// to sign in again.
+fn unseal<U: SessionUser, R: Wire>(bytes: &[u8]) -> HyveResult<Option<R>> {
+    match bytes.split_first_chunk() {
+        Some((written, record)) if u64::from_le_bytes(*written) == format::<U, R>() => {
+            decode(record).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn decode<T: Wire>(bytes: &[u8]) -> HyveResult<T> {
     let aligned = hyve::serde::AlignedBytes::copy_from(bytes);
     T::from_binary(&aligned)
@@ -199,7 +225,7 @@ fn credentials<U: SessionUser>(
     };
     let mut records = vec![SessionWrite {
         key: token::key("s", &session),
-        value: record.to_binary()?.into_vec(),
+        value: seal::<U, _>(&record)?,
         ttl: cfg.idle.min(cfg.absolute),
     }];
     let refresh = match client {
@@ -212,7 +238,7 @@ fn credentials<U: SessionUser>(
             };
             records.push(SessionWrite {
                 key: token::key("r", &r),
-                value: record.to_binary()?.into_vec(),
+                value: seal::<U, _>(&record)?,
                 ttl: cfg.refresh,
             });
             Some(r)
@@ -325,7 +351,7 @@ pub async fn refresh<U: SessionUser>(refresh_token: &str) -> HyveResult<SignedIn
         .session_record(&key)
         .await?
         .ok_or_else(unauthenticated)?;
-    let mut previous: RefreshRecord = decode(&bytes)?;
+    let mut previous: RefreshRecord = unseal::<U, _>(&bytes)?.ok_or_else(unauthenticated)?;
     if previous.used {
         cache.revoke_sessions(&family).await?;
         return Err(unauthenticated());
@@ -335,7 +361,7 @@ pub async fn refresh<U: SessionUser>(refresh_token: &str) -> HyveResult<SignedIn
     previous.used = true;
     records.push(SessionWrite {
         key: key.clone(),
-        value: previous.to_binary()?.into_vec(),
+        value: seal::<U, _>(&previous)?,
         ttl: cfg.refresh,
     });
     if !cache
@@ -346,6 +372,11 @@ pub async fn refresh<U: SessionUser>(refresh_token: &str) -> HyveResult<SignedIn
     }
     Ok(signed_in(issued, &cfg, Client::Bearer, None))
 }
+
+/// Where moving a session's expiry costs a write to a database, it waits until
+/// it moves by more than this, or than a tenth of a shorter idle time. Earlier
+/// counts too: a deployment may have shortened the idle time.
+const RENEW_AFTER: Duration = Duration::from_secs(60);
 
 type Rule<U> = Arc<dyn Fn(&U) -> bool + Send + Sync>;
 
@@ -417,10 +448,12 @@ impl<U: SessionUser> Guard for AuthGuard<U> {
                 None => return Err(unauthenticated()),
             };
             let key = token::key("s", token);
-            let Some((bytes, family)) = cache.session_record(&key).await? else {
+            let Some(stored) = cache.session(&key).await? else {
                 return Err(unauthenticated());
             };
-            let record: SessionRecord = decode(&bytes)?;
+            let Some(record) = unseal::<U, SessionRecord>(&stored.value)? else {
+                return Err(unauthenticated());
+            };
             if record.until <= now_micros() {
                 return Err(unauthenticated());
             }
@@ -448,11 +481,11 @@ impl<U: SessionUser> Guard for AuthGuard<U> {
             }
             let remaining =
                 Duration::from_micros(record.until.saturating_sub(now_micros()).max(0) as u64);
-            if remaining.is_zero()
-                || !cache
-                    .renew_session(&key, &family, config(cx.scope).idle.min(remaining))
-                    .await?
-            {
+            let ttl = config(cx.scope).idle.min(remaining);
+            let fresh = (stored.expires_in)
+                .is_some_and(|left| left.abs_diff(ttl) <= RENEW_AFTER.min(ttl / 10));
+            let family = stored.family;
+            if remaining.is_zero() || !(fresh || cache.renew_session(&key, &family, ttl).await?) {
                 return Err(unauthenticated());
             }
             cx.scope.provide(Principal::new(record.principal));

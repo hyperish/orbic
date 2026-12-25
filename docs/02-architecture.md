@@ -23,6 +23,7 @@ orbic/
     orbic-msa/             # 서비스 간 내부 통신(`hyve-serde` 바이너리 RPC/이벤트 버스), 분산 트레이싱, 헬스체크
     orbic-realtime/        # WebTransport(QUIC) 및 WebSocket(WS) 룸·프레즌스·seq 상태 조정자
     orbic-jobs/            # 백그라운드 작업 큐(지연·재시도·DLQ), 분산 리더 락 기반 `.every`/Cron 스케줄러, 보상(SAGA) 관리
+    orbic-otlp/            # 선택형 추적 내보내기: `hyve-trace` 스팬을 OTLP/HTTP로 수집기에 전송
     orbic-notify/          # 이메일(SMTP/API), 모바일·웹 푸시(APNs Live Activity / FCM), HMAC 서명 검증 외부 웹훅 게이트웨이
     orbic-storage/         # 선택형 파일 저장 어댑터(로컬 디스크, S3 호환 API), 멀티파트 업로드와 무결성 검증
     orbic-adapter-http/    # 외부 표준 레일(HTTP/JSON, 03 규약) 및 내부 고속 레일(`hyve-serde` 바이너리) 어댑터, CORS·보안 헤더·요청 크기 제한·`/health`·`/metrics` 노출
@@ -43,6 +44,7 @@ orbic/
 ```
 
 - **`orbic-core` → `orbic-cache` (2026-11-24)**: 저장소 계층인 `orbic-cache`는 파이프라인을 모르고, `orbic-core`의 멱등성 게이트와 `RateLimit` 가드가 앱이 `provide`한 `Cache`에서 저장소를 얻습니다(`04-open-questions.md` 결정됨).
+- **`orbic-auth` → `orbic-db` (제안, 2026-12-25)**: 앱의 DB에 두는 세션 저장소 `DbSessions` 때문입니다. `orbic-cache`는 저장소의 계약 `SessionBackend`만 갖고 DB를 모르며, `orbic-core`도 그대로입니다. 두 크레이트 모두 이미 모든 `orbic` 서버에 있어 새 의존성은 없습니다(`03-adapters-and-pipeline.md` §2).
 - **코어 무오염 원칙**: `orbic-core`와 비즈니스 서비스 코드는 외부 전송 규약(HTTP 헤더, JSON 문자열, 특정 클라우드 바인딩 타입)을 직접 다루지 않고 `hyve`의 모델·오류·취소 계약을 기준으로 동작합니다.
 
 ## 3. 확정 MIT 포크 스택 및 내부 코어 `unit optimization` 타깃 (2026-11-19 확정)
@@ -82,6 +84,8 @@ orbic/
 
 
 ### 선택형 서버 기능의 의존성
+
+**`otlp` (제안, 2026-12-25, 받은 패키지의 `Cargo.toml`로 라이선스 확인)**: `orbic-otlp`는 `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `opentelemetry-http` (각 `=0.33.1`, 최소 Rust 1.75)로 스팬을 묶고 부호화합니다. 이들과 `prost` (`0.14.6`)는 `Apache-2.0` 단독이므로 의존성으로만 쓰고 포크하거나 코드를 옮기지 않습니다(`hyperish/docs` `05-development-rules.md` §7). 배포판에 의존성 고지를 싣는 앱은 이 라이선스를 포함해야 합니다. 직접 쓰지 않은 이유는 OTLP의 재시도·대기열·부호화가 이미 검증돼 있고, `otlp`를 켠 앱만 비용을 내기 때문입니다. 이 크레이트들의 HTTP 클라이언트 피처는 켜지 않습니다. 켜면 두 번째 `reqwest`(0.13)가 들어오므로, 이미 고정한 `reqwest 0.12.28`(rustls, ring, 운영체제 신뢰 저장소)로 보냅니다. 지표·로그 신호와 gRPC, 압축도 켜지 않습니다. 기본 피처의 의존성 트리는 그대로입니다. `opentelemetry-proto`와 `prost`는 테스트가 보낸 내용을 해석할 때도 씁니다. [내보내기](../crates/orbic-otlp/src/export.rs)
 
 `cache-redis`는 `fred 10.1.0`의 RESP3와 rustls를 사용합니다. 데이터는 태그·키 무효화를 발행하고, L1 값을 재사용할 때 서버에 저장된 리비전을 대조합니다. 인증과 멱등 결과는 직접 조회합니다. `storage-s3`는 `rust-s3 0.38.0`로 multipart 요청을 서명합니다. `jobs`는 `cron 0.17.0`과 `chrono 0.4.45`로 UTC 실행 시각을 계산합니다. [캐시 통합 테스트](../scripts/test-cache.sh) · [스토리지 통합 테스트](../scripts/test-storage-s3.sh) · [잡 큐 테스트](../crates/orbic-jobs/tests/queue.rs)
 

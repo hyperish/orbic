@@ -46,6 +46,37 @@
 - **종료 신호 (제안, 2026-12-08)**: `orbic::shutdown_signal()`(`orbic_adapter_http::shutdown_signal`)은 Unix에서 SIGINT(Ctrl-C)나 SIGTERM, 그 밖에서는 Ctrl-C가 오면 끝나는 퓨처입니다. `docker stop`, Kubernetes, systemd는 SIGTERM을 보내므로, 서버의 `main`은 `orbic::serve(app, listener, orbic::shutdown_signal())`로 위의 드레인을 받습니다. `tokio::signal::ctrl_c()`만 기다리면 SIGTERM의 기본 동작이 드레인 없이 프로세스를 끝냅니다. 처리기는 퓨처를 처음 폴링할 때가 아니라 함수를 부를 때 설치하므로, 서버가 뜨는 중에 온 신호도 놓치지 않습니다. Tokio 런타임 안에서 부릅니다. Windows 분기는 컴파일만 확인했습니다(`x86_64-pc-windows-gnu`). 운영체제가 처리기 설치를 거부하면 그 신호는 기본 동작(종료)을 유지하고, 퓨처는 그 신호로 끝나지 않습니다.
   - 강제 종료까지의 시간: 오케스트레이터는 SIGTERM 뒤 정해진 시간이 지나면 SIGKILL을 보냅니다(`docker stop` 10초, Kubernetes `terminationGracePeriodSeconds` 30초, systemd `TimeoutStopSec` 90초가 기본). 실행 중인 요청을 끝까지 드레인하려면 이 시간이 `shutdown_grace`에 취소 유예 1초를 더한 것보다 길어야 합니다. 기본값(유예 30초)이면 Docker는 `docker stop -t 35`나 Compose의 `stop_grace_period: 35s`, Kubernetes는 `terminationGracePeriodSeconds: 35` 이상입니다. 짧게 둘 수 없으면 `shutdown_grace`와 `request_timeout`을 함께 줄입니다.
   - `hyve` 템플릿이 생성하는 서버는 별도 변경에서 이 함수로 바꿉니다. [신호](../crates/orbic-adapter-http/src/signal.rs) · [SIGTERM 드레인 테스트](../crates/orbic/tests/shutdown.rs)
+- **패닉 (제안, 2026-12-25)**: 가드, 추출, 핸들러가 패닉하면 그 요청만 `500 internal_error`로 끝나고 연결과 서버는 계속 동작합니다. 0.1.5까지는 패닉이 연결의 작업을 끝내서 클라이언트는 응답 없이 끊긴 연결을 받았고(프록시 뒤에서는 `502`), `TestClient`와 인프로세스 호출에서는 패닉이 호출한 쪽으로 번졌습니다.
+  - 잡는 곳은 `orbic-core`의 요청 진입점입니다(`orbic_core::catch_panic`). 그래서 두 레일과 인프로세스 호출, `TestClient`가 같은 답을 받습니다. 패닉은 다른 내부 결함과 같은 `Internal` 오류가 되므로 재시도 가능으로 표시하지 않고, 응답에는 패닉 메시지가 나가지 않습니다.
+  - 기록: 표준 오류 출력에 두 줄이 남습니다. Rust의 패닉 훅이 파일과 줄 번호를 쓰고(orbic은 훅을 바꾸지 않음), `orbic-core`가 `requestId`와 함께 원문을 씁니다. 두 번째 줄은 가려지는 오류의 기존 기록 형식(`04-open-questions.md`, 로그)과 같습니다.
+  - 언와인드하면서 요청이 쥐고 있던 것이 풀립니다. 열린 트랜잭션은 롤백되고, 멱등 키는 풀려 다시 시도할 수 있고, 실행 중 요청 수는 줄어듭니다.
+  - 페이지(`serge`)는 파이프라인을 거치지 않으므로 `orbic-adapter-http`가 같은 함수로 잡습니다. 이때 페이지 요청의 가려진 오류도 이제 API처럼 원문을 표준 오류 출력에 남기고, 오류 봉투에 `requestId`를 싣습니다. 첫 바이트를 보낸 뒤 스트림이 패닉하면 상태 코드를 바꿀 수 없으므로, 스트림 오류와 같이 기록하고 응답을 끊습니다.
+  - 한계: 언와인드로 잡으므로 `panic = "abort"` 프로필로 빌드한 서버는 패닉에 프로세스가 끝납니다. 핸들러가 `tokio::spawn`한 작업의 패닉은 그 작업의 `JoinError`이며 요청의 패닉이 아닙니다.
+  - [구현](../crates/orbic-core/src/caught.rs) · [연결 유지·레일·멱등 키 테스트](../crates/orbic-tests/tests/panics.rs) · [페이지 테스트](../crates/orbic/tests/site.rs)
+- **준비 상태 (제안, 2026-12-25)**: `GET /health/ready`는 이 서버가 지금 요청을 처리할 수 있는지를 데이터베이스까지 확인해 답합니다. `GET /health`는 그대로이며(확정, `04-open-questions.md`) 데이터베이스를 보지 않습니다.
+  - 나누는 이유: 오케스트레이터는 생존 확인(liveness)이 실패하면 프로세스를 다시 시작하고, 준비 확인(readiness)이 실패하면 트래픽만 뺍니다. 데이터베이스 장애를 생존 확인에 넣으면 고칠 수 없는 문제로 모든 복제본이 다시 시작하고, 장애가 끝난 뒤 한꺼번에 연결합니다. 그래서 Kubernetes에서는 `livenessProbe`에 `/health`, `readinessProbe`에 `/health/ready`를 씁니다. 부하 분산기의 상태 확인에는 `/health/ready`를 씁니다.
+  - 응답: 준비됐으면 `200 text/plain` `ok`, 데이터베이스가 답하지 않으면 `503` `database unavailable`, 셧다운이 시작됐으면 데이터베이스를 보지 않고 `503` `shutting down`입니다. 원인은 응답에 싣지 않고, 상태가 바뀔 때만 표준 오류 출력에 한 줄로 남깁니다. `/health`처럼 앱 루트 경로이며 가드·봉투·CORS·HTTPS 요구를 적용하지 않고 메트릭에 세지 않습니다.
+  - 확인 방법: 풀에서 연결을 하나 받아 PostgreSQL은 `SELECT 1`, SQLite는 스키마 표를 읽습니다(파일을 실제로 읽음). 기한은 연결 대기를 포함해 800 ms(`HttpConfig::ready_timeout`)로, Kubernetes 프로브의 기본 제한 1초 안에 원인을 담은 답을 하기 위한 값입니다. 풀이 바닥나 그 안에 연결을 받지 못해도 준비되지 않은 것으로 답합니다. 그 서버는 다른 요청에도 연결을 줄 수 없기 때문입니다.
+  - 인증 없이 열려 있으므로 확인은 한 번에 하나만 하고, 결과를 1초 동안 함께 씁니다. 그래서 요청이 아무리 많아도 데이터베이스에는 초당 한 번까지만 묻습니다.
+  - 대상: `orbic::serve`와 `TestClient`가 앱에 `provide`된 모든 `Db`를 찾아 확인합니다. 루트가 아니라 컴포넌트에 준 것도 포함하고, 같은 풀은 한 번만 봅니다. `Db`가 없는 앱은 요청을 받는 중이면 준비된 것입니다. `HttpApp`을 직접 만들면 `HttpApp::ready_when(이름, 확인)`으로 더합니다. 어댑터는 데이터베이스를 모르고 확인 함수만 받습니다. Redis/Valkey, 객체 저장소 같은 다른 의존은 확인하지 않습니다.
+  - `orbic-msa`의 서비스 클라이언트는 전처럼 `/health`를 확인합니다. 데이터베이스 장애로 모든 복제본을 후보에서 빼면, 데이터베이스를 쓰지 않는 호출까지 실패하기 때문입니다.
+  - 앱 라우트가 `/health/ready`와 겹치면 `/health`와 같이 HTTP 앱을 만들 때 실패합니다.
+  - [구현](../crates/orbic-adapter-http/src/ready.rs) · [데이터베이스 장애 테스트](../crates/orbic-tests/tests/readiness.rs)
+
+- **요청 추적 (제안, 2026-12-25)**: 앱 루트에 `hyve::trace::Tracer`를 제공하면 HTTP 요청마다 스팬 하나가 생기고, 라우트·상태 코드·걸린 시간이 남습니다. 0.1.5까지는 라우트에 닿은 API 요청만 스팬을 열었고 상태와 시간이 없었으며, 페이지 요청은 들어온 `traceparent`를 버렸습니다.
+  - 스팬을 여는 곳은 상태 코드를 아는 `orbic-adapter-http`입니다. 파이프라인은 어댑터가 연 스팬 안에서 돌고(`RequestMeta::span`) 새로 열지 않습니다. 그래서 핸들러의 로그, 하위 호출의 `traceparent`, 스팬이 모두 같은 ID를 씁니다. HTTP를 거치지 않는 호출(인프로세스, 스케줄)은 지금처럼 파이프라인이 엽니다.
+  - 이름은 `GET /v1/projects/{id}`처럼 메서드와 라우트 패턴입니다. 맞는 라우트가 없으면 메서드만 씁니다. 실제 경로와 쿼리는 어디에도 넣지 않습니다. 비밀번호 재설정 링크처럼 경로에 비밀이 들어갈 수 있고, 경로마다 이름이 달라지면 집계할 수 없기 때문입니다.
+  - 스팬이 닫히기 직전에 `http.server.request.duration` 기록(`Kind::Gauge`, 초)이 하나 나옵니다. 필드는 OpenTelemetry의 HTTP 규약을 따라 `http.request.method`, `http.route`(있을 때), `http.response.status_code`, `error.type`(5xx에서 클라이언트가 받은 오류 코드. 가려진 원문은 `requestId`로 표준 오류 출력에서 찾음)입니다. 응답을 만들지 못하고 끝난 요청(클라이언트가 끊음, 종료 유예가 지남)은 상태 코드 없이 `error.type`이 `cancelled`입니다. 4xx는 서버의 오류로 표시하지 않습니다.
+  - 시간은 본문을 다 읽은 때부터 응답 헤더를 만들 때까지입니다(`/metrics`와 같은 구간). 스트리밍 SSR의 본문은 페이지 스팬이 따로 재며, 요청 스팬의 자식으로 스트림이 끝날 때 닫힙니다.
+  - 405, 413, 415, HTTPS 거부, `503 timeout`처럼 핸들러에 닿지 않은 요청도 남습니다. 서비스 간 호출이 바이너리를 거절당해 JSON으로 다시 보내면 받는 쪽에는 `415`와 재시도, 두 스팬이 남습니다. `/health`, `/health/ready`, `/metrics`, OpenAPI 문서는 `/metrics`에서와 같이 뺍니다. hyper가 거절한 잘못된 HTTP와 본문을 보내다 끊은 요청도 스팬이 없습니다.
+  - 들어온 W3C `traceparent`는 API와 페이지 모두에서 부모로 받고 표본 추출 여부도 따릅니다. 형식이 틀리면 새 추적을 시작합니다. 누가 보냈는지는 가리지 않으므로, 외부에서 온 값을 믿지 않으려면 경계의 프록시가 이 헤더를 지웁니다. `tracestate`는 읽지도 넘기지도 않습니다.
+  - 컴포넌트에 따로 제공한 `Tracer`는 그 컴포넌트의 스팬을 온전히 받습니다. 루트에도 있으면 이 스팬은 요청 스팬의 자식이고, 루트에 없으면 어댑터는 스팬을 열지 않고 지금처럼 파이프라인만 엽니다. 상태와 시간은 루트의 `Tracer`에만 남습니다. `Tracer`가 없으면 어댑터가 하는 일은 없습니다. [추적 테스트](../crates/orbic-tests/tests/tracing.rs)
+- **OTLP 내보내기 (제안, 2026-12-25)**: `orbic`의 `otlp` 피처(기본 꺼짐)를 켜고 `OTEL_EXPORTER_OTLP_ENDPOINT`(또는 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`)를 정하면, `orbic::serve`가 위의 스팬을 OTLP/HTTP(protobuf)로 보냅니다. 앱 코드는 바꾸지 않습니다.
+  - 꺼졌을 때의 비용: 피처가 꺼지면 의존성도 코드도 없습니다. 피처를 켜고 주소를 정하지 않으면(또는 `OTEL_SDK_DISABLED=true`, `OTEL_TRACES_EXPORTER=none`) `Tracer`를 제공하지 않으므로 스레드도 연결도 요청별 작업도 없습니다.
+  - 설정은 OpenTelemetry 표준 환경 변수를 그대로 읽습니다. `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT`(기본 10초), `OTEL_BSP_*`(대기열 2048, 묶음 512, 주기 5초)입니다. `hyve.toml`에 따로 키를 두지 않는 이유는 수집기와 운영 도구가 이 변수들을 이미 넣어 주기 때문입니다. 주소가 `http://`나 `https://`로 시작하지 않거나, 지원하지 않는 프로토콜(`grpc`, `http/json`)이나 내보내기(`zipkin` 등)를 고르거나, 기다릴 시간이 숫자가 아니면 시작할 때 오류입니다. 표본은 호출한 쪽이 뺀 추적만 빼고 모두 보내는 방식(`parentbased_always_on`, 또는 비율이 없거나 1인 `parentbased_traceidratio`) 하나이며, `OTEL_TRACES_SAMPLER`가 다른 것을 요구하면 정한 것보다 많이 보내지 않도록 이것도 시작할 때 오류입니다. 비율은 수집기에서 정합니다. 압축은 하지 않으며 `OTEL_EXPORTER_OTLP_COMPRESSION`은 무시합니다.
+  - 앱이 루트에 자기 `Tracer`를 제공했으면 `serve`는 그것을 바꾸지 않습니다. 둘 다 쓰려면 `Otlp::from_env()`로 만들어 자기 `Tracer`에서 `otlp.record(record)`로 넘기고, 끝날 때 `otlp.shutdown().await`를 부릅니다.
+  - 옮기는 규칙: 스팬은 스팬으로(HTTP 요청은 `SERVER`, 나머지는 `INTERNAL`), 로그와 `Count`·`Gauge`는 그 스팬의 이벤트로 붙습니다(스팬마다 128개까지, 넘으면 버린 수를 적음). `requestId`는 `orbic.request_id` 속성이라 표준 오류 출력의 기록과 이어집니다. OTLP의 지표와 로그 신호는 보내지 않습니다. 부모가 표본에서 뺀 추적은 보내지 않습니다.
+  - 요청은 전송을 기다리지 않습니다. 끝난 스팬은 유한한 대기열에 넣고 전용 스레드가 묶어 보내며, 대기열이 차면 버립니다. 수집기에 닿지 못하면 실패가 시작될 때와 회복될 때 표준 오류 출력에 한 줄씩 남깁니다. 정상 종료는 드레인이 끝난 뒤 남은 스팬을 최대 5초 동안 보냅니다. 오케스트레이터의 종료 시간에 이만큼을 더합니다. [내보내기 테스트](../crates/orbic-otlp/tests/export.rs)
 
 <a id="http-origin"></a>
 
@@ -59,10 +90,21 @@ Phase 1~2의 프로덕션 오리진은 네이티브 `HttpApp`의 HTTP/1.1 리스
 |---|---|---|
 | **Dual-Rail API 전송** | `hyve-api` + `orbic-core` | • **표준 레일**: 외부 호환용 **HTTP/JSON** (`hyperish/docs` `03-api-protocol.md` 준수: 커서 페이지네이션, `expectedVersion` 낙관적 잠금, `RateLimit-*` 헤더)<br>• **고속 레일**: `serge` ↔ `orbic` 인라인 서버 함수 및 MSA 호출 시 **`hyve-serde` 제로카피 바이너리** 직결(요청-응답은 `orbic-adapter-http`의 바이너리 본문, 스키마가 어긋나면 표준 레일로 폴백). 두 레일은 같은 경로에서 미디어 타입으로 구분하며, 와이어 형식은 `hyve/docs/03-adapters-and-pipeline.md` §3을 따름 및 클라이언트 언마운트 시 종단 간 취소(`CancellationToken`) 전파 |
 | **Dual-Rail 실시간 (WT / WS)** | `orbic-realtime` (`seq`, 룸 상태, 중복 제거) | **WebTransport(HTTP/3 QUIC 다중 스트림·데이터그램)**를 1순위로 연결하고, QUIC/UDP가 차단된 네트워크에서는 **WebSocket**(`04-realtime-communication.md`)으로 자동 폴백. 고속 레일은 폴백 WS에서도 `hyve-serde` 바이너리 프레임을 유지하고, JSON 텍스트 프레임은 외부 클라이언트용 표준 레일에만 씀. 브라우저 WebTransport도 커스텀 인증 헤더를 보낼 수 없으므로 동일한 `?ticket=` 일회용 티켓 핸드셰이크를 쓰며, 폴백 전환 시에도 `seq`·중복 제거 `id` 연속성을 유지 |
-| **인증·세션 (`orbic-auth`)** | `orbic-auth` + `orbic-cache` | 웹(`HttpOnly` 쿠키 + `X-CSRF-Token`)과 네이티브/CLI(`Bearer` 토큰) 이중 전송 어댑터. 즉시 철회 보장을 위해 **Opaque 세션의 권위 저장소 직접 조회를 기본**(단일 노드는 인프로세스 저장소, 멀티 레플리카는 L2 Redis/Valkey)으로 하며, 멀티 레플리카에서 L1 캐싱 옵트인 시 초단기 TTL·단절 시 L1 전체 플러시·노출 창 명시(`02-core-contracts.md` §6). 세션·CSRF·리프레시 토큰은 OS의 암호학적 난수원에서 만든 256비트 값이며(`hyperish/docs` `03-api-protocol.md` §3의 64비트 이상 요구를 충족) `Ulid` 같은 식별용 ID를 쓰지 않음. 세션을 철회하면 같은 계열의 리프레시 토큰도 폐기함. 단일 노드의 인프로세스 저장소는 프로세스를 재시작하면 세션이 사라짐 |
+| **인증·세션 (`orbic-auth`)** | `orbic-auth` + `orbic-cache` | 웹(`HttpOnly` 쿠키 + `X-CSRF-Token`)과 네이티브/CLI(`Bearer` 토큰) 이중 전송 어댑터. 즉시 철회 보장을 위해 **Opaque 세션의 권위 저장소 직접 조회를 기본**(단일 노드는 인프로세스 저장소, 멀티 레플리카는 L2 Redis/Valkey)으로 하며, 멀티 레플리카에서 L1 캐싱 옵트인 시 초단기 TTL·단절 시 L1 전체 플러시·노출 창 명시(`02-core-contracts.md` §6). 세션·CSRF·리프레시 토큰은 OS의 암호학적 난수원에서 만든 256비트 값이며(`hyperish/docs` `03-api-protocol.md` §3의 64비트 이상 요구를 충족) `Ulid` 같은 식별용 ID를 쓰지 않음. 세션을 철회하면 같은 계열의 리프레시 토큰도 폐기함. 단일 노드의 인프로세스 저장소는 프로세스를 재시작하면 세션이 사라짐. 앱의 DB에 두면 남음(아래, 제안 2026-12-25) |
 | **DB & Cache** | `orbic-db`, `orbic-cache` (Phase 1 캐시 규칙, 제안 2026-11-24: TTL은 적재를 시작한 때부터 세고, 0이면 동시 적재만 합치고 저장하지 않으며, 오류는 저장하지 않고, 한 키에는 한 타입의 값만 둠) | **PostgreSQL** 및 **SQLite/LibSQL** 드라이버 어댑터(`#[table]` 체이닝 + `sql!` 매크로), **L1 인메모리(`quick_cache` S3-FIFO) + L2 `Redis/Valkey`(`fred` RESP3)** Tiered 캐시 어댑터(Singleflight·태그 무효화) |
 | **Storage · Jobs · Notify** | `orbic-storage`, `orbic-jobs`, `orbic-notify` | 로컬 파일 저장 및 S3 호환 멀티파트 업로드(크기·체크섬 검증 후 활성화), 지연·재시도·DLQ 작업 큐 및 Cron 스케줄러, 이메일·푸시(APNs/FCM)·HMAC 웹훅 어댑터 |
 | **`serge` 웹 서빙** | `orbic-adapter-serge` | Phase 2에서 버전이 맞는 번들을 마운트하고 라우트 가드 실행 뒤 정적 HTML 또는 SSR 스트림을 제공합니다. HTTP 응답과 취소는 Orbic이 소유합니다. [번들·서빙 v1](https://github.com/hyperish/serge/blob/main/docs/03-adapters-and-pipeline.md#bundle-v1) · [SSR 타입](https://github.com/hyperish/serge/blob/main/docs/03-adapters-and-pipeline.md#ssr-v1) |
+
+- **DB 세션 저장소 (제안, 2026-12-25)**: 세션을 앱의 PostgreSQL이나 SQLite에 둡니다. 서버를 다시 시작하거나 배포해도 로그인이 유지되고, 같은 DB를 쓰는 서버들이 세션을 함께 씁니다. 0.1.5까지는 Redis 없이는 재시작할 때마다 모두 로그아웃됐습니다.
+  - 켜는 법은 한 줄입니다: `Cache::in_memory().with_sessions(DbSessions::new(&db).await?)`. `sign_in`, `sign_out`, `refresh`, `current`, `AuthGuard`는 그대로 씁니다. 기본값은 바꾸지 않습니다(인프로세스). Redis를 쓰는 `Cache`에 붙이면 세션만 DB로 갑니다. 이런 앱의 테스트는 Redis를 쓸 때처럼 `TestClient::as_user` 대신 `as_user_async(user).await?`로 로그인합니다(동기 `as_user`는 패닉).
+  - `orbic-cache`는 저장소의 계약(`SessionBackend`)만 알고, SQL은 `orbic-auth`에 있습니다. DB가 권위 저장소이므로 가드는 요청마다 DB에서 세션을 읽습니다(기본 키 조회 한 번). 철회는 다음 요청부터 모든 서버에 적용됩니다. DB가 답하지 않으면 `401`이 아니라 재시도 가능한 `503`입니다.
+  - 테이블은 `orbic_sessions` 하나이며 `DbSessions::new`가 없을 때만 만듭니다(`orbic_jobs`와 같은 방식). 이미 있으면 DDL을 실행하지 않으므로, 권한을 나눈 배포에서는 소유자 계정으로 한 번 만든 뒤 서버에는 `SELECT`·`INSERT`·`UPDATE`·`DELETE`만 주면 됩니다. 토큰은 지금처럼 SHA-256으로만 저장하고, 만료는 서버들의 시계가 아니라 DB의 시계로 판정합니다.
+  - 유휴 연장은 만료가 1분(유휴 시간이 10분보다 짧으면 그 10분의 1) 넘게 달라질 때만 씁니다. 배포로 유휴 시간을 줄였으면 기존 세션도 다음 요청부터 줄어든 시간을 따릅니다. 그래서 계속 쓰는 세션도 쓰기는 분당 한 번 이하이고, 그만큼 일찍 만료될 수 있습니다.
+  - 리프레시 토큰 회전은 옛 기록이 읽었을 때 그대로인 경우에만 바꾸는 한 트랜잭션입니다. 같은 토큰을 동시에 두 서버에 보내면 하나만 성공하고, 진 쪽이 재사용으로 보아 그 계열을 모두 철회합니다(인프로세스·Redis와 같은 규칙). PostgreSQL에서는 계열마다 권고 잠금을 잡아, 철회와 동시에 진행되던 회전이 새 세션을 남기지 못하게 합니다.
+  - 만료된 행은 로그인할 때마다 100개까지 지웁니다. 로그인 한 번이 만드는 행은 많아야 둘이므로 쌓이지 않습니다.
+  - 저장한 기록에는 사용자 타입의 지문이 붙습니다. 배포로 `SessionUser` 타입의 필드가 바뀌면 옛 세션은 `401`이 되어 다시 로그인합니다. 지문이 없던 때는 바뀐 타입으로 읽어 `500`이 나거나 다른 값으로 읽힐 수 있었습니다. 같은 코드를 쓰는 Redis에도 적용되며, 그래서 0.1.5가 Redis에 남긴 세션은 올릴 때 한 번 끝납니다.
+  - `sign_in`, `refresh`, `sign_out`은 핸들러가 연 `db.tx`가 끝난 뒤에 부릅니다. 자기 연결을 따로 쓰므로 그 트랜잭션과 함께 롤백되지 않고, 쓰기가 한 번에 하나인 SQLite에서는 안에서 부르면 서로 기다리다 실패합니다(파일 DB는 5초 뒤 `500`).
+  - 이것만으로 여러 복제본을 지원하지는 않습니다. 멱등 키와 `RateLimit`는 여전히 프로세스마다이므로, `Cache::from_env`는 Redis 없이 `HYPERISH_ORBIC_REPLICAS`가 2 이상이면 지금처럼 시작을 거부합니다. [저장소](../crates/orbic-auth/src/store.rs) · [두 엔진의 테스트](../crates/orbic-tests/tests/sessions.rs)
 
 <a id="deployment-storage"></a>
 

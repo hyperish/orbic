@@ -6,13 +6,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hyve_api::BoxFuture;
 use hyve_core::{Ctx, HyveError, HyveResult};
-use sqlx::postgres::{PgPool, PgPoolOptions, Postgres};
+use sqlx::postgres::{PgConnectOptions, PgPool, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use tokio::sync::Mutex;
 
 use crate::driver::{self, Text, Want};
 use crate::migrate::Migrations;
+use crate::pool::{DEFAULT_ACQUIRE_TIMEOUT, PoolConfig, STARTUP_WAIT};
 use crate::sql::Bind;
 use crate::table::Table;
 use crate::value::DbValue;
@@ -56,6 +58,50 @@ enum Pool {
 #[derive(Clone)]
 pub struct Db {
     pool: Pool,
+    ping: Ping,
+}
+
+type Ping = Arc<dyn Fn() -> BoxFuture<'static, HyveResult<()>> + Send + Sync>;
+
+/// [`Db::ping`] for `pool`, made where the pool is opened.
+///
+/// sqlx's generic code is compiled into the crate that runs it, which for an
+/// app's queries is the app. This and its two callers are generic or
+/// `#[inline]` so that the ping lands there too. As an `async fn` called from
+/// `orbic` (for `/health/ready`) it compiled a second copy of both drivers:
+/// 0.8 MB of a stripped release server.
+fn ping_through<DB>(pool: &sqlx::Pool<DB>, sql: &'static str) -> Ping
+where
+    DB: sqlx::Database,
+    for<'p> &'p sqlx::Pool<DB>: sqlx::Executor<'p, Database = DB>,
+{
+    let pool = pool.clone();
+    Arc::new(move || {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::Executor::execute(&pool, sql)
+                .await
+                .map(drop)
+                .map_err(driver::error)
+        })
+    })
+}
+
+#[inline]
+fn postgres(pool: PgPool) -> Db {
+    Db {
+        ping: ping_through(&pool, "SELECT 1"),
+        pool: Pool::Postgres(pool),
+    }
+}
+
+/// Reads a table, so that the file is read, not only the worker reached.
+#[inline]
+fn sqlite(pool: SqlitePool) -> Db {
+    Db {
+        ping: ping_through(&pool, "SELECT 1 FROM sqlite_schema LIMIT 1"),
+        pool: Pool::Sqlite(pool),
+    }
 }
 
 impl fmt::Debug for Db {
@@ -119,37 +165,85 @@ fn sqlite_setup() {
     });
 }
 
+/// Whether sqlx opens this `sqlite:` URL in memory (its options do not say).
+fn sqlite_in_memory(url: &str) -> bool {
+    let rest = url
+        .trim_start_matches("sqlite://")
+        .trim_start_matches("sqlite:");
+    let (database, params) = rest.split_once('?').unwrap_or((rest, ""));
+    database == ":memory:" || params.split('&').any(|p| p == "mode=memory")
+}
+
+/// Opens a pool and its first connection. sqlx retries a refused connection
+/// only within one acquire, so a database that is still starting is waited for
+/// here, past the acquire timeout that later queries get.
+async fn open<DB: sqlx::Database>(
+    config: &PoolConfig,
+    options: <DB::Connection as sqlx::Connection>::Options,
+) -> HyveResult<sqlx::Pool<DB>> {
+    let pool = sqlx::pool::PoolOptions::<DB>::new()
+        .max_connections(config.max_connections)
+        .min_connections(config.min_connections)
+        .acquire_timeout(config.acquire_timeout)
+        .idle_timeout(config.idle_timeout)
+        .max_lifetime(config.max_lifetime)
+        .connect_lazy_with(options);
+    let started = std::time::Instant::now();
+    loop {
+        match pool.acquire().await {
+            Ok(_) => return Ok(pool),
+            Err(sqlx::Error::PoolTimedOut) if started.elapsed() < STARTUP_WAIT => {}
+            Err(e) => return Err(driver::error(e)),
+        }
+    }
+}
+
 impl Db {
-    /// Connects to `url`: `postgres://...` or `sqlite:...`.
+    /// Connects to `url` (`postgres://...` or `sqlite:...`) with the default
+    /// [`PoolConfig`].
     ///
     /// For a `sqlite:` URL: the first SQLite `Db` turns off SQLite's memory
     /// statistics and heap limits (`soft_heap_limit`/`hard_heap_limit`
     /// pragmas) for the whole process.
     pub async fn connect(url: &str) -> HyveResult<Db> {
-        let pool = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            Pool::Postgres(
-                PgPoolOptions::new()
-                    .connect(url)
-                    .await
-                    .map_err(driver::error)?,
-            )
+        Self::connect_with(url, PoolConfig::default()).await
+    }
+
+    /// [`connect`](Self::connect) with another pool size or time limits.
+    /// Fails on settings that cannot work, before connecting. A database that
+    /// refuses connections or is still starting gets 30 s (or the acquire
+    /// timeout, if longer) to come up.
+    ///
+    /// A SQLite database in memory lives as long as a connection to it, so
+    /// for one the idle timeout and lifetime do not apply and one connection
+    /// always stays open.
+    pub async fn connect_with(url: &str, config: PoolConfig) -> HyveResult<Db> {
+        config.check()?;
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            let opts: PgConnectOptions = url.parse().map_err(driver::error)?;
+            Ok(postgres(open(&config, opts).await?))
         } else if url.starts_with("sqlite:") {
             sqlite_setup();
             let opts: SqliteConnectOptions = url
                 .parse()
                 .map_err(|e| HyveError::internal(format!("invalid SQLite URL `{url}`: {e}")))?;
-            Pool::Sqlite(
-                SqlitePoolOptions::new()
-                    .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
-                    .await
-                    .map_err(driver::error)?,
-            )
+            let config = if sqlite_in_memory(url) {
+                let min = config.min_connections.max(1);
+                config
+                    .min_connections(min)
+                    .idle_timeout(None)
+                    .max_lifetime(None)
+            } else {
+                config
+            };
+            Ok(sqlite(
+                open(&config, opts.row_buffer_size(SQLITE_ROW_BUFFER)).await?,
+            ))
         } else {
-            return Err(HyveError::internal(format!(
+            Err(HyveError::internal(format!(
                 "unsupported database URL `{url}`; use `postgres://...` or `sqlite:...`"
-            )));
-        };
-        Ok(Db { pool })
+            )))
+        }
     }
 
     /// A fresh SQLite database in memory, separate from every other one, with
@@ -198,14 +292,13 @@ impl Db {
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(4)
+            .acquire_timeout(DEFAULT_ACQUIRE_TIMEOUT)
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
             .await
             .expect("Db::in_memory: SQLite in memory");
-        Db {
-            pool: Pool::Sqlite(pool),
-        }
+        sqlite(pool)
     }
 
     /// The dialect.
@@ -320,6 +413,23 @@ impl Db {
         match &self.pool {
             Pool::Postgres(p) => Some(p),
             Pool::Sqlite(_) => None,
+        }
+    }
+
+    /// Whether the database answers now: takes a connection like any query
+    /// and reads through it (on SQLite, from the file). Waits up to the
+    /// acquire timeout, so give it a deadline of its own.
+    pub async fn ping(&self) -> HyveResult<()> {
+        (self.ping)().await
+    }
+
+    /// Whether two handles share one pool.
+    pub fn ptr_eq(&self, other: &Db) -> bool {
+        match (&self.pool, &other.pool) {
+            // The options live in the shared pool.
+            (Pool::Sqlite(a), Pool::Sqlite(b)) => std::ptr::eq(a.options(), b.options()),
+            (Pool::Postgres(a), Pool::Postgres(b)) => std::ptr::eq(a.options(), b.options()),
+            _ => false,
         }
     }
 

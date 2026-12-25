@@ -9,7 +9,8 @@
 //!   refused (unsent) on a dialect it was not verified on.
 //! - [`Migrations`], and [`testing::TempPostgres`] for PostgreSQL tests.
 //! - [`OrbicConfig`]: `[orbic]` in `hyve.toml`; [`Db::from_config`] connects
-//!   to its `database_url` (`hyve dev` points it at a local database).
+//!   to its `database_url` (`hyve dev` points it at a local database), with
+//!   its [`PoolConfig`].
 //!
 //! PostgreSQL and SQLite use sqlx 0.9.1. Generated tables decode borrowed
 //! driver values with Orbic's specialized checked column reader.
@@ -20,6 +21,7 @@ mod db;
 mod describe;
 mod driver;
 mod migrate;
+mod pool;
 mod query;
 mod sql;
 mod sqlx_row;
@@ -34,6 +36,10 @@ pub use describe::{Described, sql_type};
 #[doc(hidden)]
 pub use hyve_core::HyveResult as ProjectionResult;
 pub use migrate::{Migration, Migrations, workspace_root};
+pub use pool::{
+    DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_LIFETIME,
+    PoolConfig,
+};
 pub use query::{Delete, Order, Select, Update};
 pub use sql::{Bind, Encode, Marker, Sql, assert_all_columns, assert_column, bind, types};
 pub use table::{Column, Table, column_value, next_column};
