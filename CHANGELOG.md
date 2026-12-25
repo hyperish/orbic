@@ -58,6 +58,7 @@ together. Entries that break existing users start with **Breaking:**.
   `Cache::in_memory().with_sessions(DbSessions::new(&db).await?)`. It creates
   the table `orbic_sessions` when it is missing. The default is still the
   process. Idempotency keys and `RateLimit` stay in the process or Redis.
+  Sign in after a `db.tx` has ended, not inside it.
   Tests of such an app sign in with `TestClient::as_user_async`.
 
 ### Changed

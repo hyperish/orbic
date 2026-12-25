@@ -152,6 +152,7 @@ both!(
     a_revoked_family_stays_dead,
     use_extends_a_session_with_few_writes,
     an_outage_is_not_a_sign_out,
+    a_shorter_idle_time_applies_to_the_next_request,
     a_changed_user_signs_in_again,
 );
 
@@ -315,6 +316,32 @@ mod next {
             self.name.clone()
         }
     }
+}
+
+async fn a_shorter_idle_time_applies_to_the_next_request(shared: Shared) {
+    let db = shared.open().await;
+    let tokens = sign_in(&server(&db).await).await;
+    // The same database after a deployment that shortened the idle time.
+    let minute = Duration::from_secs(60);
+    let shorter = AuthConfig {
+        idle: minute,
+        ..AuthConfig::default()
+    };
+    let sessions = DbSessions::new(&db).await.unwrap();
+    let next = TestClient::new(
+        OrbicApp::new()
+            .provide(Cache::in_memory().with_sessions(sessions))
+            .provide(shorter)
+            .mount(
+                "/me",
+                component()
+                    .wrap(AuthGuard::<Member>::require_user())
+                    .get("/", me),
+            ),
+    );
+    assert_eq!(status(&next, Method::Get, &tokens).await, 200);
+    wait(&db, minute).await;
+    assert_eq!(status(&next, Method::Get, &tokens).await, 401);
 }
 
 async fn a_changed_user_signs_in_again(shared: Shared) {

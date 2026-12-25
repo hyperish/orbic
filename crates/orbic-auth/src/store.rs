@@ -19,6 +19,11 @@ use orbic_db::{Bind, Db, Dialect, Sql, Tx, bind};
 /// so a revocation applies to the next request on every server. Idempotency
 /// keys and `RateLimit` stay in the [`Cache`](orbic_cache::Cache) itself, so
 /// this alone does not make an app ready for several replicas.
+///
+/// Sign in, refresh and sign out after a [`Db::tx`] of the handler has ended,
+/// not inside it: they use a connection of their own, so they do not roll back
+/// with it, and SQLite, which has one writer, makes them wait for the handler
+/// that is waiting for them until they fail.
 #[derive(Clone)]
 pub struct DbSessions {
     db: Db,

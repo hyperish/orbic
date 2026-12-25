@@ -373,8 +373,9 @@ pub async fn refresh<U: SessionUser>(refresh_token: &str) -> HyveResult<SignedIn
     Ok(signed_in(issued, &cfg, Client::Bearer, None))
 }
 
-/// Where extending a session costs a write to a database, it waits until it
-/// moves the expiry by this much, or by a tenth of a shorter idle time.
+/// Where moving a session's expiry costs a write to a database, it waits until
+/// it moves by more than this, or than a tenth of a shorter idle time. Earlier
+/// counts too: a deployment may have shortened the idle time.
 const RENEW_AFTER: Duration = Duration::from_secs(60);
 
 type Rule<U> = Arc<dyn Fn(&U) -> bool + Send + Sync>;
@@ -481,8 +482,8 @@ impl<U: SessionUser> Guard for AuthGuard<U> {
             let remaining =
                 Duration::from_micros(record.until.saturating_sub(now_micros()).max(0) as u64);
             let ttl = config(cx.scope).idle.min(remaining);
-            let fresh =
-                (stored.expires_in).is_some_and(|left| left + RENEW_AFTER.min(ttl / 10) >= ttl);
+            let fresh = (stored.expires_in)
+                .is_some_and(|left| left.abs_diff(ttl) <= RENEW_AFTER.min(ttl / 10));
             let family = stored.family;
             if remaining.is_zero() || !(fresh || cache.renew_session(&key, &family, ttl).await?) {
                 return Err(unauthenticated());
