@@ -35,6 +35,7 @@ pub(crate) fn batches(endpoint: Option<&str>) -> HyveResult<BatchSpanProcessor> 
             )));
         }
     }
+    check_sampler()?;
     let runtime = Handle::try_current()
         .map_err(|_| invalid("the exporter must be made inside a tokio runtime".into()))?;
     let client = reqwest::Client::builder()
@@ -60,6 +61,30 @@ pub(crate) fn batches(endpoint: Option<&str>) -> HyveResult<BatchSpanProcessor> 
     // `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`.
     batches.set_resource(&Resource::builder().build());
     Ok(batches)
+}
+
+/// Spans are not sampled here: every trace is sent, except those the caller
+/// left out. Ignoring a variable that asks for fewer would send, and bill,
+/// all of them.
+fn check_sampler() -> HyveResult<()> {
+    let Some(sampler) = var("OTEL_TRACES_SAMPLER") else {
+        return Ok(());
+    };
+    let ratio = var("OTEL_TRACES_SAMPLER_ARG");
+    let every = match sampler.as_str() {
+        "parentbased_always_on" => true,
+        // Without a ratio, OpenTelemetry takes 1.
+        "parentbased_traceidratio" => ratio.as_ref().is_none_or(|r| r.parse() == Ok(1.0)),
+        _ => false,
+    };
+    if every {
+        return Ok(());
+    }
+    let ratio = ratio.map_or_else(String::new, |r| format!(" with `{r}`"));
+    Err(invalid(format!(
+        "OTEL_TRACES_SAMPLER: `{sampler}`{ratio} is not supported; use `parentbased_always_on` \
+         (every trace the caller did not leave out) and sample in the collector"
+    )))
 }
 
 fn timeout() -> HyveResult<Duration> {

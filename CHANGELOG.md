@@ -51,8 +51,10 @@ together. Entries that break existing users start with **Breaking:**.
   continue the caller's `traceparent`, as API requests did.
 - Feature `otlp` (off by default): `orbic::serve` sends those spans to an
   OpenTelemetry collector over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is
-  set. It reads the other standard `OTEL_*` variables too. Without the feature
-  nothing is compiled in, and without the variable nothing runs.
+  set. It reads the other standard `OTEL_*` variables too. It sends
+  every trace the caller did not leave out (`parentbased_always_on`), and
+  refuses to start when `OTEL_TRACES_SAMPLER` asks for fewer or for others. Without the feature nothing is compiled in, and without the
+  variable nothing runs.
 - `DbSessions` keeps sessions in the app's PostgreSQL or SQLite, so they
   outlive a restart and are shared by the servers on one database:
   `Cache::in_memory().with_sessions(DbSessions::new(&db).await?)`. It creates

@@ -201,12 +201,25 @@ fn variables_decide() {
     // Uncompressed works everywhere, so this does not stop a server.
     let gzip = ("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip");
     assert_eq!(made(&[ENDPOINT, gzip]), "on");
+    // Every trace the caller did not leave out, in each way to say it.
+    let sampler = ("OTEL_TRACES_SAMPLER", "parentbased_always_on");
+    assert_eq!(made(&[ENDPOINT, sampler]), "on");
+    let ratio = ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio");
+    assert_eq!(made(&[ENDPOINT, ratio]), "on");
+    let all = ("OTEL_TRACES_SAMPLER_ARG", "1");
+    assert_eq!(made(&[ENDPOINT, ratio, all]), "on");
+    let some = made(&[ENDPOINT, ratio, ("OTEL_TRACES_SAMPLER_ARG", "0.25")]);
+    assert!(
+        some.contains("`parentbased_traceidratio` with `0.25`"),
+        "{some}"
+    );
     // What cannot work stops the start and names the variable.
     for (name, value) in [
         ("OTEL_EXPORTER_OTLP_ENDPOINT", "127.0.0.1:4318"),
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
         ("OTEL_EXPORTER_OTLP_TIMEOUT", "10s"),
         ("OTEL_TRACES_EXPORTER", "zipkin"),
+        ("OTEL_TRACES_SAMPLER", "always_off"),
     ] {
         let message = made(&[ENDPOINT, (name, value)]);
         assert!(
