@@ -14,6 +14,7 @@ use hyve_api::Wire;
 use hyve_core::{HyveError, HyveResult};
 use quick_cache::sync::{EntryAction, EntryResult};
 
+use crate::authority::SessionBackend;
 use crate::clock::Clock;
 use crate::idempotency::IdempotencyStore;
 use crate::key::{CacheKey, Tag};
@@ -83,7 +84,7 @@ struct Tags {
 /// `AuthGuard` take their stores from it, and assembly fails without it.
 /// Cheap to clone.
 #[derive(Clone)]
-pub struct Cache(Arc<Inner>);
+pub struct Cache(Arc<Inner>, Option<Arc<dyn SessionBackend>>);
 
 struct Inner {
     #[cfg(feature = "redis")]
@@ -125,7 +126,7 @@ impl Cache {
 
     /// An in-process cache of `capacity` entries reading `clock`.
     pub fn in_memory_with(capacity: usize, clock: Clock) -> Self {
-        Cache(Arc::new(Inner {
+        let inner = Inner {
             #[cfg(feature = "redis")]
             redis: None,
             #[cfg(feature = "redis")]
@@ -141,7 +142,20 @@ impl Cache {
             idempotency: IdempotencyStore::new(clock.clone()),
             rate_limits: RateLimitStore::new(clock.clone()),
             clock,
-        }))
+        };
+        Cache(Arc::new(inner), None)
+    }
+
+    /// Keeps sessions in `store`, such as `orbic::DbSessions`, instead of
+    /// this process or Redis. Everything else stays where it was. Clones made
+    /// before keep their own store, so call this before providing the cache.
+    pub fn with_sessions(mut self, store: impl SessionBackend + 'static) -> Self {
+        self.1 = Some(Arc::new(store));
+        self
+    }
+
+    pub(crate) fn backend(&self) -> Option<&dyn SessionBackend> {
+        self.1.as_deref()
     }
 
     /// Connects independent replicas to one Redis/Valkey namespace.
@@ -154,7 +168,7 @@ impl Cache {
         let task = remote
             .subscribe(move |message| {
                 if let Some(inner) = weak.upgrade() {
-                    let cache = Cache(inner);
+                    let cache = Cache(inner, None);
                     match message.and_then(|m| m.split_once(':')) {
                         Some(("key", k)) => {
                             cache.0.l1.remove(&CacheKey::encoded(k));
@@ -177,13 +191,10 @@ impl Cache {
     /// Whether sessions and other guard state are authoritative on this process.
     pub fn is_local(&self) -> bool {
         #[cfg(feature = "redis")]
-        {
-            self.redis().is_none()
-        }
+        let shared = self.redis().is_some();
         #[cfg(not(feature = "redis"))]
-        {
-            true
-        }
+        let shared = false;
+        !shared && self.backend().is_none()
     }
 
     /// Constructs the app's cache from its explicit runtime configuration.

@@ -44,7 +44,7 @@ pub use crate::testing::{TestClient, TestRequest, TestResponse};
 #[cfg(feature = "server")]
 pub use orbic_adapter_http::{HttpApp, HttpConfig, HttpError, ServerListener, shutdown_signal};
 #[cfg(feature = "server")]
-pub use orbic_auth::{AuthConfig, AuthGuard, Client, SessionUser, SignedIn};
+pub use orbic_auth::{AuthConfig, AuthGuard, Client, DbSessions, SessionUser, SignedIn};
 #[cfg(feature = "server")]
 pub use orbic_cache::{Cache, CacheOpts};
 /// Timing for [`BackendComponent::scheduled`]: a fixed interval or a UTC cron.

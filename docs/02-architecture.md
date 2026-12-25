@@ -44,6 +44,7 @@ orbic/
 ```
 
 - **`orbic-core` → `orbic-cache` (2026-11-24)**: 저장소 계층인 `orbic-cache`는 파이프라인을 모르고, `orbic-core`의 멱등성 게이트와 `RateLimit` 가드가 앱이 `provide`한 `Cache`에서 저장소를 얻습니다(`04-open-questions.md` 결정됨).
+- **`orbic-auth` → `orbic-db` (제안, 2026-12-25)**: 앱의 DB에 두는 세션 저장소 `DbSessions` 때문입니다. `orbic-cache`는 저장소의 계약 `SessionBackend`만 갖고 DB를 모르며, `orbic-core`도 그대로입니다. 두 크레이트 모두 이미 모든 `orbic` 서버에 있어 새 의존성은 없습니다(`03-adapters-and-pipeline.md` §2).
 - **코어 무오염 원칙**: `orbic-core`와 비즈니스 서비스 코드는 외부 전송 규약(HTTP 헤더, JSON 문자열, 특정 클라우드 바인딩 타입)을 직접 다루지 않고 `hyve`의 모델·오류·취소 계약을 기준으로 동작합니다.
 
 ## 3. 확정 MIT 포크 스택 및 내부 코어 `unit optimization` 타깃 (2026-11-19 확정)

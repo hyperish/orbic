@@ -53,6 +53,12 @@ together. Entries that break existing users start with **Breaking:**.
   OpenTelemetry collector over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is
   set. It reads the other standard `OTEL_*` variables too. Without the feature
   nothing is compiled in, and without the variable nothing runs.
+- `DbSessions` keeps sessions in the app's PostgreSQL or SQLite, so they
+  outlive a restart and are shared by the servers on one database:
+  `Cache::in_memory().with_sessions(DbSessions::new(&db).await?)`. It creates
+  the table `orbic_sessions` when it is missing. The default is still the
+  process. Idempotency keys and `RateLimit` stay in the process or Redis.
+  Tests of such an app sign in with `TestClient::as_user_async`.
 
 ### Changed
 
@@ -63,6 +69,10 @@ together. Entries that break existing users start with **Breaking:**.
   `database_acquire_timeout = "30s"` for the old wait. Connecting at startup
   still waits 30 s for a database that is coming up. `OrbicConfig` has five
   new public fields, so a struct literal needs `..OrbicConfig::default()`.
+- **Breaking:** A stored session remembers the shape of the app's
+  `SessionUser`, and one written for another shape is `401`, not misread or a
+  `500`. Sessions that 0.1.5 left in Redis therefore end with this upgrade:
+  users sign in once more.
 - **Breaking:** With a `Tracer` at the app's root, an HTTP request's span is
   named `GET /v1/projects/{id}`, not `/v1/projects/{id}`, and has one more
   record. `RequestMeta` has a new public field, `span`, so a struct literal

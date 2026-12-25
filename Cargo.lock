@@ -1786,6 +1786,7 @@ dependencies = [
  "hyve",
  "orbic-cache",
  "orbic-core",
+ "orbic-db",
  "sha2 0.11.1",
  "subtle",
 ]
