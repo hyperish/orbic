@@ -24,6 +24,7 @@ mod metrics;
 mod ready;
 mod server;
 mod signal;
+mod trace;
 pub use server::ServerListener;
 pub use signal::shutdown_signal;
 
@@ -140,6 +141,8 @@ pub struct HttpApp {
     documents: Vec<(String, &'static str, Bytes)>,
     metrics: metrics::Metrics,
     ready: ready::Readiness,
+    /// Whether the app provides a `Tracer` at its root.
+    traced: bool,
     plaintext: bool,
 }
 
@@ -211,7 +214,9 @@ impl HttpApp {
         if !problems.is_empty() {
             return Err(HttpError { problems });
         }
+        let traced = pipeline.provided::<hyve::trace::Tracer>().is_some();
         Ok(HttpApp {
+            traced,
             pipeline,
             settings: Settings {
                 max_body: config.max_body,
@@ -332,6 +337,7 @@ impl HttpApp {
             let id = header_str(headers, HEADER_REQUEST_ID)
                 .and_then(|v| RequestId::parse(v).ok())
                 .unwrap_or_default();
+            let span = self.request_span(parts, &id, || site.route_pattern(path));
             let peer = peer.ip().to_canonical();
             let mut response_meta = ResponseMeta::default();
             let result = if !self.secure(headers, peer) {
@@ -351,7 +357,12 @@ impl HttpApp {
                 };
                 let meta = RequestMeta {
                     request_id: Some(id.clone()),
-                    trace_parent: trace_parent(headers),
+                    // The page's own span covers its stream and is a child
+                    // of the request's.
+                    trace_parent: match &span {
+                        Some(span) => span.context().map(|c| c.trace_parent()),
+                        None => trace_parent(headers),
+                    },
                     client_addr: Some(addr),
                     credential: self.credential(headers),
                     ..RequestMeta::default()
@@ -375,6 +386,9 @@ impl HttpApp {
                 }
             };
             self.apply_response_meta(response.headers_mut(), response_meta);
+            if let Some(span) = span {
+                span.answered(&response);
+            }
             return finish(response, &id, self.allowed_origin(headers));
         }
         self.answer(parts, body, peer).await.map(full)
@@ -400,10 +414,30 @@ impl HttpApp {
             return finish(r, &id, None);
         }
         let timer = self.metrics.start();
+        let span = self.request_span(parts, &id, || {
+            self.pipeline.route_pattern(path).map(str::to_owned)
+        });
+        let context = span.as_ref().and_then(trace::RequestSpan::context);
         let origin = self.allowed_origin(headers);
-        let response = finish(self.api(parts, body, peer, &id).await, &id, origin);
+        let response = finish(self.api(parts, body, peer, &id, context).await, &id, origin);
         timer.done(response.status());
+        if let Some(span) = span {
+            span.answered(&response);
+        }
         response
+    }
+
+    /// The request's span, when the app traces.
+    fn request_span(
+        &self,
+        parts: &http::request::Parts,
+        id: &RequestId,
+        route: impl FnOnce() -> Option<String>,
+    ) -> Option<trace::RequestSpan> {
+        self.traced.then(|| {
+            let remote = trace_parent(&parts.headers);
+            trace::RequestSpan::open(&self.pipeline, &parts.method, route(), remote, id)
+        })
     }
 
     async fn readiness(&self) -> http::Response<Bytes> {
@@ -485,6 +519,7 @@ impl HttpApp {
         body: Result<Bytes, HyveError>,
         peer: SocketAddr,
         id: &RequestId,
+        span: Option<hyve::trace::TraceContext>,
     ) -> http::Response<Bytes> {
         let headers = &parts.headers;
         let peer = peer.ip().to_canonical();
@@ -538,6 +573,7 @@ impl HttpApp {
             meta: RequestMeta {
                 request_id: Some(id.clone()),
                 trace_parent: trace_parent(headers),
+                span,
                 delivery_signature: delivery_signature(headers),
                 idempotency_key: headers
                     .get(&IDEMPOTENCY_KEY)
@@ -727,6 +763,10 @@ fn error_body(e: &HyveError, fast: bool, retry_after: Option<u64>) -> http::Resp
             format!("{{\"error\":{}}}", to_json(&ErrorBody::from_error(e))),
         ),
     };
+    if status.is_server_error() {
+        out.extensions_mut()
+            .insert(trace::ErrorType(e.code().to_owned()));
+    }
     let h = out.headers_mut();
     if e.is_retryable() {
         h.insert(

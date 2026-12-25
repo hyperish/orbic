@@ -14,6 +14,7 @@
   - 패닉은 `500 internal_error`로 답하고, `TestClient`도 패닉을 전파하지 않고 같은 `500`을 받습니다. 테스트에서 핸들러의 패닉은 이제 상태 코드로 드러납니다. [패닉](03-adapters-and-pipeline.md)
   - 커넥션 풀 기본값: 최대 10, 최소 0, 연결 대기 5초(전에는 30초), 유휴 10분, 수명 30분. 불가능한 값은 시작 오류입니다. 풀 크기를 PostgreSQL의 `max_connections`와 비교하지는 않습니다. [커넥션 풀](01-dx-and-dsl.md)
   - 준비 상태는 새 경로 `/health/ready`이고 `/health`는 생존 확인으로 그대로 둡니다. 확인 기한 800 ms, 결과 재사용 1초입니다. 풀이 바닥난 서버도 준비되지 않은 것으로 봅니다. [준비 상태](03-adapters-and-pipeline.md)
+  - 추적은 앱이 루트에 `Tracer`를 제공할 때만 요청마다 스팬 하나를 남깁니다. 이름은 라우트 패턴이 아니라 `GET /v1/projects/{id}`로 바뀌었고, 실제 경로는 기록하지 않습니다. 외부로 보내는 것은 기본 꺼짐인 `otlp` 피처이며 설정은 OpenTelemetry 표준 환경 변수만 받습니다. `orbic-core`는 `hyve-trace`만 알고 OpenTelemetry는 새 크레이트 `orbic-otlp`에만 있습니다. OpenTelemetry 크레이트는 Apache-2.0 단독이라 포크하지 않고 의존만 합니다. [요청 추적](03-adapters-and-pipeline.md)
 
 ## 결정됨
 

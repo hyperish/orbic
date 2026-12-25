@@ -2,7 +2,7 @@
 #![cfg(feature = "msa")]
 use hyve::{
     prelude::*,
-    trace::{Kind, TraceContext, Tracer},
+    trace::{Kind, Record, TraceContext, Tracer},
 };
 use orbic::{
     AuthConfig, AuthGuard, Cache, Client, Db, OrbicApp, SessionUser, component,
@@ -133,18 +133,25 @@ async fn guarded_rpc_preserves_trace_across_replicas_fallback_and_health_changes
             .iter()
             .filter(|r| r.context.request_id.as_str() == "rpc-integration")
             .collect();
-        assert_eq!(calls.len(), 4);
-        for pair in calls.as_chunks::<2>().0 {
+        let (fronts, replicas): (Vec<&Record>, Vec<&Record>) =
+            calls.into_iter().partition(|r| r.name == "GET /v1/relay");
+        // B takes no binary requests, so its call is one the client sent
+        // twice: refused with a 415, then as JSON.
+        assert_eq!((fronts.len(), replicas.len()), (2, 3));
+        for front in &fronts {
             assert_eq!(
-                pair[0].context.trace_id.to_string(),
+                front.context.trace_id.to_string(),
                 "4bf92f3577b34da6a3ce929d0e0e4736"
             );
-            assert_eq!(
-                pair[0].context.parent.unwrap().to_u128(),
-                0x00f067aa0ba902b7
-            );
-            assert_eq!(pair[1].context.trace_id, pair[0].context.trace_id);
-            assert_eq!(pair[1].context.parent, Some(pair[0].context.span_id));
+            assert_eq!(front.context.parent.unwrap().to_u128(), 0x00f067aa0ba902b7);
+        }
+        for replica in replicas {
+            assert_eq!(replica.name, "POST /v1/who");
+            let caller = fronts
+                .iter()
+                .find(|f| replica.context.parent == Some(f.context.span_id))
+                .expect("a relayed request is the parent");
+            assert_eq!(replica.context.trace_id, caller.context.trace_id);
         }
     }
     stop_a.send(()).unwrap();

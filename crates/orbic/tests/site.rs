@@ -285,3 +285,99 @@ async fn a_panicking_page_is_a_500_and_a_panicking_stream_is_cut() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// `docs/03-adapters-and-pipeline.md` §1, 요청 추적: a page request has the
+/// same span as an API one, and a child that lasts as long as its stream.
+#[tokio::test]
+async fn a_page_continues_the_callers_trace() {
+    use hyve::trace::{Kind, Record, TraceContext, Tracer};
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let auth = format!(
+        "traceparent: 00-{TRACE}-00f067aa0ba902b7-01\r\nAuthorization: Bearer local-session\r\n"
+    );
+
+    let start = async |tracer: Option<Tracer>| {
+        let root = tempfile::tempdir().unwrap();
+        let build = Ulid::new().to_string();
+        bundle(root.path(), &build, "first.js");
+        let last = Arc::new(Mutex::new(None));
+        let render = Arc::new(Render {
+            id: build,
+            last: last.clone(),
+        });
+        let policy = Policies::new().public("/").guard("/live", Signed);
+        let site = SergeHost::open(root.path(), policy, Some(render)).unwrap();
+        let mut app = OrbicApp::new().provide(site);
+        if let Some(tracer) = tracer {
+            app = app.provide(tracer);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(orbic::serve(app, listener, std::future::pending()));
+        (addr, last, server)
+    };
+
+    // Without a tracer the trace still reaches what the page calls.
+    let (addr, last, server) = start(None).await;
+    let stream = open(addr, "GET", "/live/3", &auth).await;
+    let scope = loop {
+        // While the page streams: afterwards its scope is empty.
+        if let Some(scope) = last.lock().unwrap().clone() {
+            break scope;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let context = scope.get::<TraceContext>().unwrap();
+    assert_eq!(context.trace_id.to_string(), TRACE);
+    drop(stream);
+    server.abort();
+
+    let records: Arc<Mutex<Vec<Record>>> = Arc::default();
+    let sink = records.clone();
+    let tracer = Tracer::new(move |r| sink.lock().unwrap().push(r));
+    let (addr, _, server) = start(Some(tracer)).await;
+    let take = || std::mem::take(&mut *records.lock().unwrap());
+    let stream = open(addr, "GET", "/live/3", &auth).await;
+    let mut seen = Vec::new();
+    while !seen.iter().any(|r: &Record| r.kind == Kind::Close) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        seen.append(&mut take());
+    }
+    let names: Vec<_> = seen.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "GET /live/{id}",
+            "/live/{id}",
+            "http.server.request.duration",
+            "GET /live/{id}"
+        ]
+    );
+    let (of_request, of_page) = (&seen[0].context, &seen[1].context);
+    assert_eq!(of_request.trace_id.to_string(), TRACE);
+    assert_eq!(of_page.trace_id, of_request.trace_id);
+    assert_eq!(of_page.parent, Some(of_request.span_id));
+    drop(stream);
+    while take().iter().all(|r| r.kind != Kind::Close) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Everything the site answers, by its route.
+    for (path, name, status) in [
+        (format!("/assets/{DIGEST}/first.js"), "GET /assets", 200),
+        ("/missing".to_owned(), "GET", 404),
+        ("/live/3".to_owned(), "GET /live/{id}", 401),
+        ("/redirect?panic".to_owned(), "GET /redirect", 500),
+    ] {
+        assert_eq!(request(addr, "GET", &path, "").await.0, status, "{path}");
+        let records = take();
+        let outcome = (records.iter())
+            .find(|r| matches!(r.kind, Kind::Gauge(_)))
+            .unwrap();
+        assert_eq!(records[0].name, name, "{path}");
+        let fields = format!("{:?}", outcome.fields);
+        assert!(fields.contains(&format!("Int({status})")), "{fields}");
+        assert_eq!(fields.contains("error.type"), status == 500, "{fields}");
+    }
+    server.abort();
+}

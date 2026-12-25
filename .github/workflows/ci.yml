@@ -83,6 +83,8 @@ jobs:
         run: cargo test --locked -p orbic --features jobs --test schedules
       - name: Verify service RPC, outbox transactions and signed webhook delivery
         run: cargo test --locked -p orbic --features msa,notify --test msa --test webhooks
+      - name: Verify trace export from a running server
+        run: cargo test --locked -p orbic --features otlp --test otlp
       - name: Verify shared state across Valkey clients
         run: bash scripts/test-cache.sh
       - name: Verify resumable uploads against a local object store

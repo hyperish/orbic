@@ -65,6 +65,8 @@ pub use orbic_msa as msa;
 pub use orbic_notify as notify;
 #[cfg(feature = "server")]
 pub use orbic_openapi::{OpenApiExt, OpenApiInfo};
+#[cfg(feature = "otlp")]
+pub use orbic_otlp::Otlp;
 #[cfg(feature = "realtime")]
 pub use orbic_realtime::{self as realtime, RoomExt};
 #[cfg(feature = "storage")]
@@ -133,8 +135,29 @@ pub fn openapi_json(app: OrbicApp) -> Result<String, BuildError> {
 /// let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
 /// orbic::serve(app(db, cache), listener, orbic::shutdown_signal()).await?;
 /// ```
+///
+/// With the `otlp` feature, request spans go to the OpenTelemetry collector
+/// that `OTEL_EXPORTER_OTLP_ENDPOINT` names, unless the app provides a
+/// `Tracer` itself. Without that variable the feature does nothing.
 #[cfg(feature = "server")]
 pub async fn serve(
+    app: OrbicApp,
+    listener: impl ServerListener,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()> {
+    #[cfg(feature = "otlp")]
+    if !app.provides::<hyve::trace::Tracer>()
+        && let Some(otlp) = Otlp::from_env().map_err(std::io::Error::other)?
+    {
+        let served = run(app.provide(otlp.tracer()), listener, shutdown).await;
+        otlp.shutdown().await;
+        return served;
+    }
+    run(app, listener, shutdown).await
+}
+
+#[cfg(feature = "server")]
+async fn run(
     app: OrbicApp,
     listener: impl ServerListener,
     shutdown: impl std::future::Future<Output = ()>,

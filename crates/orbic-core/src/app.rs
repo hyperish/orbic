@@ -42,6 +42,12 @@ impl OrbicApp {
         self
     }
 
+    /// Whether [`provide`](Self::provide) was called with a `T`.
+    pub fn provides<T: Send + Sync + 'static>(&self) -> bool {
+        let wanted = ContextNeed::of::<T>().type_id;
+        self.root.provides.iter().any(|(p, _)| p.type_id == wanted)
+    }
+
     /// Runs `guard` before every route ([`BackendComponent::wrap`]).
     pub fn wrap(mut self, guard: impl Guard) -> Self {
         self.root = self.root.wrap(guard);
@@ -450,17 +456,40 @@ impl Pipeline {
         self.inner.router.at(path).is_ok()
     }
 
+    /// The pattern of the API route at this concrete path, whatever its
+    /// methods (`/v1/projects/{id}`).
+    pub fn route_pattern(&self, path: &str) -> Option<&str> {
+        let matched = self.inner.router.at(path).ok()?;
+        let route = *self.inner.paths[*matched.value].first()?;
+        Some(&self.inner.routes[route].pattern)
+    }
+
+    /// Opens the span of a request for an adapter that records its outcome,
+    /// under `remote` when the caller sent a trace. Pass its context on as
+    /// [`RequestMeta::span`](crate::RequestMeta::span). It reports to the
+    /// `Tracer` at the app's root.
+    pub fn request_span(
+        &self,
+        id: hyve_core::RequestId,
+        remote: Option<hyve_trace::TraceParent>,
+        name: impl Into<String>,
+    ) -> hyve_trace::Span {
+        hyve_trace::Span::incoming(&self.inner.top, id, remote, name)
+    }
+
     /// Starts a request on a transport adapter, including graceful shutdown
-    /// accounting, tracing and inherited providers until the body is dropped.
+    /// accounting, tracing (under `trace_parent`) and inherited providers
+    /// until the body is dropped.
     pub fn adapter_request(
         &self,
         id: hyve_core::RequestId,
         route: &str,
+        trace_parent: Option<hyve_trace::TraceParent>,
     ) -> hyve_core::HyveResult<AdapterRequest> {
         self.inner.state.in_flight.fetch_add(1, Ordering::SeqCst);
         let request = AdapterRequest {
             pipeline: self.clone(),
-            span: hyve_trace::Span::request(&self.inner.top, id, route),
+            span: self.request_span(id, trace_parent, route),
         };
         if !self.is_accepting() {
             return Err(
@@ -580,6 +609,31 @@ impl Drop for AdapterRequest {
     }
 }
 
+/// What a request runs in: a span of its own, or a scope under the span its
+/// adapter opened. Both are disposed of with the request, which cancels what
+/// it started.
+enum Running {
+    Own(hyve_trace::Span),
+    Under(Scope),
+}
+
+impl Running {
+    fn scope(&self) -> &Scope {
+        match self {
+            Running::Own(span) => span.scope(),
+            Running::Under(scope) => scope,
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Running::Under(scope) = self {
+            scope.dispose();
+        }
+    }
+}
+
 /// Counts a running request until dropped.
 struct InFlight<'a>(&'a Shutdown);
 
@@ -652,13 +706,23 @@ impl Inner {
         request_id: &hyve_core::RequestId,
     ) -> Result<crate::request::Payload, HyveError> {
         let (route, params) = self.find(&req)?;
-        let span = hyve_trace::Span::incoming(
-            &route.scope,
-            request_id.clone(),
-            req.meta.trace_parent,
-            &route.pattern,
-        );
-        let scope = span.scope();
+        let running = match &req.meta.span {
+            Some(opened) if self.reports_to_root(&route.scope) => {
+                let scope = route.scope.child();
+                scope.provide(opened.clone()).provide(request_id.clone());
+                Running::Under(scope)
+            }
+            opened => Running::Own(hyve_trace::Span::incoming(
+                &route.scope,
+                request_id.clone(),
+                match opened {
+                    Some(opened) => Some(opened.trace_parent()),
+                    None => req.meta.trace_parent,
+                },
+                &route.pattern,
+            )),
+        };
+        let scope = running.scope();
         let slot = std::sync::Arc::new(CredentialSlot::default());
         scope.provide_arc(slot.clone());
         scope
@@ -711,6 +775,19 @@ impl Inner {
                 outcome
             })
             .await
+    }
+
+    /// Whether `scope` has the root's `Tracer`. A component with its own needs
+    /// a span of its own there: its logs would otherwise belong to one that
+    /// only the root's saw open.
+    fn reports_to_root(&self, scope: &Scope) -> bool {
+        let tracer = |scope: &Scope| scope.get::<hyve_trace::Tracer>();
+        match (tracer(&self.top), tracer(scope)) {
+            (Some(root), Some(own)) => {
+                Arc::ptr_eq(hyve_core::Ctx::arc(&root), hyve_core::Ctx::arc(&own))
+            }
+            (root, own) => root.is_none() && own.is_none(),
+        }
     }
 
     /// Route matching, including the fast rail's function and schema checks,

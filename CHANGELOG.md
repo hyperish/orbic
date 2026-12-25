@@ -44,6 +44,15 @@ together. Entries that break existing users start with **Breaking:**.
   database, as the liveness probe, so an outage does not restart every
   replica. The database is asked at most once a second. `Db::ping` does the
   asking.
+- Every HTTP request has one span with its route, status and duration when the
+  app provides a `hyve::trace::Tracer` at its root, also when no handler ran
+  (`404`, `405`, `413`, `503 timeout`) or the client left. The outcome is a
+  `http.server.request.duration` record before the span closes. Pages now
+  continue the caller's `traceparent`, as API requests did.
+- Feature `otlp` (off by default): `orbic::serve` sends those spans to an
+  OpenTelemetry collector over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is
+  set. It reads the other standard `OTEL_*` variables too. Without the feature
+  nothing is compiled in, and without the variable nothing runs.
 
 ### Changed
 
@@ -54,6 +63,11 @@ together. Entries that break existing users start with **Breaking:**.
   `database_acquire_timeout = "30s"` for the old wait. Connecting at startup
   still waits 30 s for a database that is coming up. `OrbicConfig` has five
   new public fields, so a struct literal needs `..OrbicConfig::default()`.
+- **Breaking:** With a `Tracer` at the app's root, an HTTP request's span is
+  named `GET /v1/projects/{id}`, not `/v1/projects/{id}`, and has one more
+  record. `RequestMeta` has a new public field, `span`, so a struct literal
+  needs `..RequestMeta::default()`, and `Pipeline::adapter_request` takes the
+  caller's trace.
 - **Breaking:** `/health/ready` is answered by the HTTP adapter, so an app with
   a route there fails to build, as for `/health` and `/metrics`.
 - **Breaking:** HTTP requests have time limits by default: a request that

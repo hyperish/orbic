@@ -63,6 +63,21 @@
   - 앱 라우트가 `/health/ready`와 겹치면 `/health`와 같이 HTTP 앱을 만들 때 실패합니다.
   - [구현](../crates/orbic-adapter-http/src/ready.rs) · [데이터베이스 장애 테스트](../crates/orbic-tests/tests/readiness.rs)
 
+- **요청 추적 (제안, 2026-12-25)**: 앱 루트에 `hyve::trace::Tracer`를 제공하면 HTTP 요청마다 스팬 하나가 생기고, 라우트·상태 코드·걸린 시간이 남습니다. 0.1.5까지는 라우트에 닿은 API 요청만 스팬을 열었고 상태와 시간이 없었으며, 페이지 요청은 들어온 `traceparent`를 버렸습니다.
+  - 스팬을 여는 곳은 상태 코드를 아는 `orbic-adapter-http`입니다. 파이프라인은 어댑터가 연 스팬 안에서 돌고(`RequestMeta::span`) 새로 열지 않습니다. 그래서 핸들러의 로그, 하위 호출의 `traceparent`, 스팬이 모두 같은 ID를 씁니다. HTTP를 거치지 않는 호출(인프로세스, 스케줄)은 지금처럼 파이프라인이 엽니다.
+  - 이름은 `GET /v1/projects/{id}`처럼 메서드와 라우트 패턴입니다. 맞는 라우트가 없으면 메서드만 씁니다. 실제 경로와 쿼리는 어디에도 넣지 않습니다. 비밀번호 재설정 링크처럼 경로에 비밀이 들어갈 수 있고, 경로마다 이름이 달라지면 집계할 수 없기 때문입니다.
+  - 스팬이 닫히기 직전에 `http.server.request.duration` 기록(`Kind::Gauge`, 초)이 하나 나옵니다. 필드는 OpenTelemetry의 HTTP 규약을 따라 `http.request.method`, `http.route`(있을 때), `http.response.status_code`, `error.type`(5xx에서 클라이언트가 받은 오류 코드. 가려진 원문은 `requestId`로 표준 오류 출력에서 찾음)입니다. 응답을 만들지 못하고 끝난 요청(클라이언트가 끊음, 종료 유예가 지남)은 상태 코드 없이 `error.type`이 `cancelled`입니다. 4xx는 서버의 오류로 표시하지 않습니다.
+  - 시간은 본문을 다 읽은 때부터 응답 헤더를 만들 때까지입니다(`/metrics`와 같은 구간). 스트리밍 SSR의 본문은 페이지 스팬이 따로 재며, 요청 스팬의 자식으로 스트림이 끝날 때 닫힙니다.
+  - 405, 413, 415, HTTPS 거부, `503 timeout`처럼 핸들러에 닿지 않은 요청도 남습니다. 서비스 간 호출이 바이너리를 거절당해 JSON으로 다시 보내면 받는 쪽에는 `415`와 재시도, 두 스팬이 남습니다. `/health`, `/health/ready`, `/metrics`, OpenAPI 문서는 `/metrics`에서와 같이 뺍니다. hyper가 거절한 잘못된 HTTP와 본문을 보내다 끊은 요청도 스팬이 없습니다.
+  - 들어온 W3C `traceparent`는 API와 페이지 모두에서 부모로 받고 표본 추출 여부도 따릅니다. 형식이 틀리면 새 추적을 시작합니다. 누가 보냈는지는 가리지 않으므로, 외부에서 온 값을 믿지 않으려면 경계의 프록시가 이 헤더를 지웁니다. `tracestate`는 읽지도 넘기지도 않습니다.
+  - 컴포넌트에 따로 제공한 `Tracer`는 그 컴포넌트의 스팬을 온전히 받습니다. 루트에도 있으면 이 스팬은 요청 스팬의 자식이고, 루트에 없으면 어댑터는 스팬을 열지 않고 지금처럼 파이프라인만 엽니다. 상태와 시간은 루트의 `Tracer`에만 남습니다. `Tracer`가 없으면 어댑터가 하는 일은 없습니다. [추적 테스트](../crates/orbic-tests/tests/tracing.rs)
+- **OTLP 내보내기 (제안, 2026-12-25)**: `orbic`의 `otlp` 피처(기본 꺼짐)를 켜고 `OTEL_EXPORTER_OTLP_ENDPOINT`(또는 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`)를 정하면, `orbic::serve`가 위의 스팬을 OTLP/HTTP(protobuf)로 보냅니다. 앱 코드는 바꾸지 않습니다.
+  - 꺼졌을 때의 비용: 피처가 꺼지면 의존성도 코드도 없습니다. 피처를 켜고 주소를 정하지 않으면(또는 `OTEL_SDK_DISABLED=true`, `OTEL_TRACES_EXPORTER=none`) `Tracer`를 제공하지 않으므로 스레드도 연결도 요청별 작업도 없습니다.
+  - 설정은 OpenTelemetry 표준 환경 변수를 그대로 읽습니다. `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT`(기본 10초), `OTEL_BSP_*`(대기열 2048, 묶음 512, 주기 5초)입니다. `hyve.toml`에 따로 키를 두지 않는 이유는 수집기와 운영 도구가 이 변수들을 이미 넣어 주기 때문입니다. 주소가 `http://`나 `https://`로 시작하지 않거나, 지원하지 않는 프로토콜(`grpc`, `http/json`)이나 내보내기(`zipkin` 등)를 고르거나, 기다릴 시간이 숫자가 아니면 시작할 때 오류입니다. 압축은 하지 않으며 `OTEL_EXPORTER_OTLP_COMPRESSION`은 무시합니다.
+  - 앱이 루트에 자기 `Tracer`를 제공했으면 `serve`는 그것을 바꾸지 않습니다. 둘 다 쓰려면 `Otlp::from_env()`로 만들어 자기 `Tracer`에서 `otlp.record(record)`로 넘기고, 끝날 때 `otlp.shutdown().await`를 부릅니다.
+  - 옮기는 규칙: 스팬은 스팬으로(HTTP 요청은 `SERVER`, 나머지는 `INTERNAL`), 로그와 `Count`·`Gauge`는 그 스팬의 이벤트로 붙습니다(스팬마다 128개까지, 넘으면 버린 수를 적음). `requestId`는 `orbic.request_id` 속성이라 표준 오류 출력의 기록과 이어집니다. OTLP의 지표와 로그 신호는 보내지 않습니다. 부모가 표본에서 뺀 추적은 보내지 않습니다.
+  - 요청은 전송을 기다리지 않습니다. 끝난 스팬은 유한한 대기열에 넣고 전용 스레드가 묶어 보내며, 대기열이 차면 버립니다. 수집기에 닿지 못하면 실패가 시작될 때와 회복될 때 표준 오류 출력에 한 줄씩 남깁니다. 정상 종료는 드레인이 끝난 뒤 남은 스팬을 최대 5초 동안 보냅니다. 오케스트레이터의 종료 시간에 이만큼을 더합니다. [내보내기 테스트](../crates/orbic-otlp/tests/export.rs)
+
 <a id="http-origin"></a>
 
 ### HTTP 오리진과 TLS (확정, 2026-11-26)

@@ -116,6 +116,10 @@ pub struct RequestMeta {
     pub request_id: Option<RequestId>,
     /// Validated trace identity of a calling service.
     pub trace_parent: Option<hyve_trace::TraceParent>,
+    /// The span the adapter opened for this request
+    /// ([`Pipeline::request_span`](crate::Pipeline::request_span)). The
+    /// pipeline runs under it; without one it opens its own.
+    pub span: Option<hyve_trace::TraceContext>,
     /// Signed webhook delivery metadata when supplied by the sender.
     pub delivery_signature: Option<DeliverySignature>,
     /// `Idempotency-Key`.
