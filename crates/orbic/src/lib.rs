@@ -56,7 +56,7 @@ pub use orbic_core::{
     component,
 };
 #[cfg(feature = "server")]
-pub use orbic_db::{Db, Migrations, OrbicConfig, Tx};
+pub use orbic_db::{Db, Migrations, OrbicConfig, PoolConfig, Tx};
 #[cfg(feature = "jobs")]
 pub use orbic_jobs as jobs;
 #[cfg(feature = "msa")]

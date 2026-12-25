@@ -212,6 +212,24 @@ pub fn project_rpc_component() -> BackendComponent {
   - 마이그레이션은 앞으로만 갑니다. 되돌리기(down) 마이그레이션은 이 변경의 범위가 아닙니다. 되돌리려면 그 변경을 거꾸로 하는 새 마이그레이션을 더합니다. 마이그레이션은 각각 트랜잭션 안에서 실행되므로 트랜잭션 안에서 못 쓰는 문장(`CREATE INDEX CONCURRENTLY` 등)은 전처럼 쓸 수 없습니다.
   - `hyve-orbic dev`는 서버를 워크스페이스 루트에서 실행하므로 `from_dir("migrations")`가 루트의 디렉터리를 찾습니다. `fullstack`·`orbic-service` 템플릿의 서버는 작업 디렉터리를 루트로 옮기지 않으므로, 하위 폴더에서 `cargo run`으로 직접 실행하면 이제 오류로 멈춥니다(전에는 마이그레이션 없이 떴음).
   - [실행기](../crates/orbic-db/src/migrate.rs) · [잠금](../crates/orbic-db/src/db.rs) · [동시 시작·잠금 대기 테스트(PostgreSQL·SQLite)](../crates/orbic-db/tests/migrate.rs)
+- **커넥션 풀 (제안, 2026-12-25)**: `Db::connect`와 `Db::from_config`가 여는 풀의 크기와 시간 한도를 정합니다. 0.1.5까지는 sqlx의 기본값이 고정이었습니다.
+  - 설정은 `PoolConfig`이며 `Db::connect_with(url, PoolConfig::default().max_connections(20))`로 줍니다. 배포에서 코드를 바꾸지 않고 정할 수 있도록 `[orbic]`의 키와 환경 변수로도 받습니다. `Db::from_config`가 둘을 읽고 환경 변수가 이깁니다.
+
+    | `[orbic]` 키 (`HYPERISH_ORBIC_` + 대문자) | 기본값 | 뜻 |
+    |---|---|---|
+    | `database_max_connections` | `10` | 한 프로세스가 동시에 여는 연결 수 |
+    | `database_min_connections` | `0` | 쓰지 않아도 열어 두는 연결 수 |
+    | `database_acquire_timeout` | `"5s"` | 쿼리나 트랜잭션이 빈 연결을 기다리는 시간 |
+    | `database_idle_timeout` | `"10m"` | 쉬는 연결을 닫을 때까지의 시간. `"off"`면 닫지 않음 |
+    | `database_max_lifetime` | `"30m"` | 연결 하나의 최대 수명. `"off"`면 한도 없음 |
+
+  - 기본값의 근거: 크기·최소·유휴·수명은 sqlx의 기본값 그대로입니다. 연결 대기만 30초에서 5초로 줄입니다. HTTP의 요청 실행 한도가 30초라서(`03-adapters-and-pipeline.md` §1) 둘이 같으면, 풀이 바닥났을 때 요청이 재시도할 수 없는 `503 timeout`으로 끝납니다. 5초면 아무 일도 실행하지 않은 요청이 재시도 가능한 `503 service_unavailable`(`Retry-After` 포함)을 받습니다. 연결 대기는 요청 실행 한도보다 짧게 두어야 합니다.
+  - 크기는 프로세스마다입니다. PostgreSQL에서는 복제본 수(롤링 배포 중에는 옛것과 새것의 합) × `database_max_connections`가 서버의 `max_connections`(기본 100)에서 예약분을 뺀 값보다 작아야 합니다. 서버의 한도와 비교해 시작을 막지는 않습니다. PgBouncer 같은 풀러 뒤에서는 풀이 서버의 한도보다 커도 되기 때문입니다.
+  - 시작할 때의 오류: 다음 값은 연결하기 전에 모두 모아 한 오류로 알립니다. 연결 수 0(sqlx는 패닉), 262143(PostgreSQL이 받는 `max_connections`의 상한)을 넘는 연결 수(sqlx는 그만큼의 대기열을 미리 할당해, 5천만이면 3.5 GB를 씀), 최대보다 큰 최소(sqlx는 조용히 줄임), 0인 연결 대기 시간, 1초보다 짧은 유휴·수명(쉬는 연결이 바로 닫혀 쿼리마다 새로 연결하고, sqlx의 정리 작업이 쉬지 않고 돎), 365일보다 긴 시간(sqlx의 시각 덧셈이 넘쳐 패닉).
+  - 서버가 시작할 때 DB가 아직 뜨는 중이면(연결 거부, PostgreSQL의 `the database system is starting up`) 전처럼 30초까지 기다립니다. 연결 대기 시간이 30초보다 길면 그 시간까지입니다.
+  - 메모리의 SQLite(`sqlite::memory:`, `?mode=memory`)는 마지막 연결이 닫히면 사라집니다. 그래서 유휴·수명 한도를 적용하지 않고 연결을 하나 이상 유지합니다. 0.1.5까지는 `Db::connect("sqlite::memory:")`의 데이터가 10분 동안 쓰지 않으면 사라졌습니다. `Db::in_memory()`는 전부터 이렇게 동작했습니다.
+  - [설정과 검사](../crates/orbic-db/src/pool.rs) · [두 엔진의 풀 테스트](../crates/orbic-db/tests/pool.rs)
+
 - **값과 오류 (제안, 2026-11-24)**: SQLite에서 `Timestamp`는 정렬과 비교가 맞도록 Unix 마이크로초 정수로 저장하고, PostgreSQL에서는 `timestamptz`입니다. 엔진 타입 대응은 SQLite `BOOLEAN`/`INTEGER`/`REAL`/`TEXT`/`BLOB`/`DATETIME`, PostgreSQL `BOOL`/`INT2·4·8`/`FLOAT4·8`/`TEXT`·`VARCHAR`·`BPCHAR`/`BYTEA`/`TIMESTAMPTZ`·`TIMESTAMP`이며, 그 밖의 타입은 `null`(미확인)입니다. 드라이버 오류는 연결·풀 장애가 재시도 가능한 `Infra` `service_unavailable`, 유일성 위반이 `Domain` `already_exists`, 외래 키·검사 제약 위반이 `Domain` `constraint_violated`, 나머지는 `Internal`입니다. 행이 없는 `fetch_one`은 `<테이블>_not_found`입니다.
 - **캐시 파일과 매크로 (제안, 2026-11-24)**: 쿼리 하나는 `.orbic/sql/<쿼리 원문 FNV-1a 해시 16자리>.json` 파일 하나이며, 원문·파라미터 타입·결과 컬럼(이름, 타입, 널 가능성)·검증된 방언을 담습니다. 형식은 `orbic-sql-cache` 크레이트에 있고 매크로와 `hyve-orbic`이 함께 씁니다. 타입은 `bool`·`int`·`float`·`text`·`bytes`·`timestamp`이고, 검증한 엔진이 알려주지 않으면 `null`입니다(SQLite는 파라미터 타입을, PostgreSQL은 대부분의 식 컬럼의 널 가능성을 알려주지 않음 — 2026-11-24 `sqlx` 0.9.1 `describe`로 확인). 매크로는 인자를 캐시가 기록한 파라미터 타입으로 묶고(맞지 않는 Rust 타입은 컴파일 오류), 타입이 `null`이면 인자의 Rust 타입이 정하는 타입으로 묶습니다(Rust 타입마다 하나). 모델이 있으면 결과 컬럼이 모델 필드를 빠짐없이 덮는지, 타입이 같은지, 널 가능한 컬럼이 `Option` 필드인지를 상수 평가로 확인하며, `null`인 사실은 컴파일 때 확인하지 않고 행을 디코딩할 때 확인합니다(어긋나면 컬럼 이름이 담긴 `Internal` 오류). 결과 컬럼이 있는 쿼리에 모델을 적지 않으면 오류입니다. 캐시 파일이 바뀌면 그 파일을 쓰는 크레이트가 다시 컴파일됩니다.
 - **실행 주체 (제안)**: 캐시 생성과 점검은 `orbic`이 제공하는 `hyve-orbic` 실행 파일의 `codegen` 단계이고, `hyve codegen`이 이를 호출합니다(`hyve/docs/01-dx-and-dsl.md` §2). `hyve-orbic stages`는 `orbic` 버전과 `codegen`을 한 줄씩 출력합니다. 쿼리 목록은 빌드를 구동하지 않고 워크스페이스의 `.rs` 소스를 토큰 단위로 훑어 얻습니다(2026-11-24 변경: 빌드를 구동하면 증분 빌드가 매크로 확장을 다시 하지 않아 목록이 빠지고, 매번 새 대상 디렉터리로 빌드하면 느림). `macro_rules!` 본문 안의 `sql!`도 찾고, 문서 주석과 문자열 안의 것은 무시합니다. `[orbic] codegen_exclude`(워크스페이스 루트 기준 경로 목록)에 든 경로는 훑지 않습니다(컴파일 실패 테스트용). `hyve-orbic codegen`은 캐시를 쓰고, `--check`는 쓰지 않고 빠지거나 다른 파일이 있으면 실패하며, `--prune`은 어떤 `sql!`도 쓰지 않는 파일을 지웁니다. 운영 방언에서 실패한 쿼리는 위치(`파일:줄`)와 엔진의 메시지로 보고되고 단계가 실패합니다. 운영 방언이 PostgreSQL이면 SQLite에서도 분석해 두 엔진이 파라미터 수·컬럼 이름과 순서·알려준 타입에서 합의할 때만 `sqlite`를 검증된 방언으로 기록합니다(한쪽이 모르는 타입은 다른 쪽 값을 쓰고, 널 가능성은 어느 쪽이든 널 가능하면 널 가능, 어느 쪽이든 모르면 모름). 임시 PostgreSQL의 접속 정보는 환경 변수 `HYPERISH_TEST_POSTGRES_URL`로 받고, 하네스는 그 서버에 실행마다 격리된 임시 데이터베이스를 만들었다가 지웁니다. 변수가 없으면 PostgreSQL이 필요한 단계와 테스트는 건너뛰지 않고 실패합니다.

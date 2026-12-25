@@ -12,6 +12,7 @@
   - PostgreSQL TLS는 운영체제 신뢰 저장소(`tls-rustls-ring-native-roots`)를 씁니다. 신뢰 저장소가 없는 최소 이미지(`scratch`, distroless static)에서 `verify-full`은 `sslrootcert`가 필요합니다. 내장 루트(`webpki-roots`)를 쓰는 대안이 있습니다. `sslrootcert`는 운영체제 루트에 더해질 뿐이라(libpq와 다름) `verify-ca`는 공개 CA의 어떤 인증서든 받아들이므로 `verify-full`을 권합니다. [실행 기록](02-architecture.md)
 - **운영 기능의 기본값과 동작 (제안, 2026-12-25)**. 프로덕션 운영에 필요한 다섯 가지(패닉, 커넥션 풀, 준비 상태, 추적, DB 세션)를 더한 변경의 선택들입니다. 결정이 나면 이 항목을 결정됨으로 옮깁니다.
   - 패닉은 `500 internal_error`로 답하고, `TestClient`도 패닉을 전파하지 않고 같은 `500`을 받습니다. 테스트에서 핸들러의 패닉은 이제 상태 코드로 드러납니다. [패닉](03-adapters-and-pipeline.md)
+  - 커넥션 풀 기본값: 최대 10, 최소 0, 연결 대기 5초(전에는 30초), 유휴 10분, 수명 30분. 불가능한 값은 시작 오류입니다. 풀 크기를 PostgreSQL의 `max_connections`와 비교하지는 않습니다. [커넥션 풀](01-dx-and-dsl.md)
 
 ## 결정됨
 

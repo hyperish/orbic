@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hyve_core::{Ctx, HyveError, HyveResult};
-use sqlx::postgres::{PgPool, PgPoolOptions, Postgres};
+use sqlx::postgres::{PgConnectOptions, PgPool, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use tokio::sync::Mutex;
 
 use crate::driver::{self, Text, Want};
 use crate::migrate::Migrations;
+use crate::pool::{PoolConfig, STARTUP_WAIT};
 use crate::sql::Bind;
 use crate::table::Table;
 use crate::value::DbValue;
@@ -119,31 +120,78 @@ fn sqlite_setup() {
     });
 }
 
+/// Whether sqlx opens this `sqlite:` URL in memory (its options do not say).
+fn sqlite_in_memory(url: &str) -> bool {
+    let rest = url
+        .trim_start_matches("sqlite://")
+        .trim_start_matches("sqlite:");
+    let (database, params) = rest.split_once('?').unwrap_or((rest, ""));
+    database == ":memory:" || params.split('&').any(|p| p == "mode=memory")
+}
+
+/// Opens a pool and its first connection. sqlx retries a refused connection
+/// only within one acquire, so a database that is still starting is waited for
+/// here, past the acquire timeout that later queries get.
+async fn open<DB: sqlx::Database>(
+    config: &PoolConfig,
+    options: <DB::Connection as sqlx::Connection>::Options,
+) -> HyveResult<sqlx::Pool<DB>> {
+    let pool = sqlx::pool::PoolOptions::<DB>::new()
+        .max_connections(config.max_connections)
+        .min_connections(config.min_connections)
+        .acquire_timeout(config.acquire_timeout)
+        .idle_timeout(config.idle_timeout)
+        .max_lifetime(config.max_lifetime)
+        .connect_lazy_with(options);
+    let started = std::time::Instant::now();
+    loop {
+        match pool.acquire().await {
+            Ok(_) => return Ok(pool),
+            Err(sqlx::Error::PoolTimedOut) if started.elapsed() < STARTUP_WAIT => {}
+            Err(e) => return Err(driver::error(e)),
+        }
+    }
+}
+
 impl Db {
-    /// Connects to `url`: `postgres://...` or `sqlite:...`.
+    /// Connects to `url` (`postgres://...` or `sqlite:...`) with the default
+    /// [`PoolConfig`].
     ///
     /// For a `sqlite:` URL: the first SQLite `Db` turns off SQLite's memory
     /// statistics and heap limits (`soft_heap_limit`/`hard_heap_limit`
     /// pragmas) for the whole process.
     pub async fn connect(url: &str) -> HyveResult<Db> {
+        Self::connect_with(url, PoolConfig::default()).await
+    }
+
+    /// [`connect`](Self::connect) with another pool size or time limits.
+    /// Fails on settings that cannot work, before connecting. A database that
+    /// refuses connections or is still starting gets 30 s (or the acquire
+    /// timeout, if longer) to come up.
+    ///
+    /// A SQLite database in memory lives as long as a connection to it, so
+    /// for one the idle timeout and lifetime do not apply and one connection
+    /// always stays open.
+    pub async fn connect_with(url: &str, config: PoolConfig) -> HyveResult<Db> {
+        config.check()?;
         let pool = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            Pool::Postgres(
-                PgPoolOptions::new()
-                    .connect(url)
-                    .await
-                    .map_err(driver::error)?,
-            )
+            let opts: PgConnectOptions = url.parse().map_err(driver::error)?;
+            Pool::Postgres(open(&config, opts).await?)
         } else if url.starts_with("sqlite:") {
             sqlite_setup();
             let opts: SqliteConnectOptions = url
                 .parse()
                 .map_err(|e| HyveError::internal(format!("invalid SQLite URL `{url}`: {e}")))?;
-            Pool::Sqlite(
-                SqlitePoolOptions::new()
-                    .connect_with(opts.row_buffer_size(SQLITE_ROW_BUFFER))
-                    .await
-                    .map_err(driver::error)?,
-            )
+            let config = if sqlite_in_memory(url) {
+                let min = config.min_connections.max(1);
+                config
+                    .min_connections(min)
+                    .idle_timeout(None)
+                    .max_lifetime(None)
+            } else {
+                config
+            };
+            Pool::Sqlite(open(&config, opts.row_buffer_size(SQLITE_ROW_BUFFER)).await?)
         } else {
             return Err(HyveError::internal(format!(
                 "unsupported database URL `{url}`; use `postgres://...` or `sqlite:...`"

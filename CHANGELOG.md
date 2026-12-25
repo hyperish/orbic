@@ -31,8 +31,22 @@ together. Entries that break existing users start with **Breaking:**.
   it does on Ctrl-C.
   ([#21](https://github.com/hyperish/orbic/pull/21))
 
+- Pool settings: `Db::connect_with(url, PoolConfig)`, and for
+  `Db::from_config` the `[orbic]` keys `database_max_connections` (10),
+  `database_min_connections` (0), `database_acquire_timeout` (`"5s"`),
+  `database_idle_timeout` (`"10m"`) and `database_max_lifetime` (`"30m"`), or
+  `HYPERISH_ORBIC_DATABASE_MAX_CONNECTIONS` and so on. The last two take
+  `"off"`. Values that cannot work are an error before connecting.
+
 ### Changed
 
+- **Breaking:** A query or transaction waits 5 s for a free connection, not
+  30 s, and then fails with the same retryable `service_unavailable` as
+  before. 30 s was also the request timeout, so an exhausted pool answered
+  `503 timeout`, which a client must not retry. Set
+  `database_acquire_timeout = "30s"` for the old wait. Connecting at startup
+  still waits 30 s for a database that is coming up. `OrbicConfig` has five
+  new public fields, so a struct literal needs `..OrbicConfig::default()`.
 - **Breaking:** HTTP requests have time limits by default: a request that
   takes over 30 s is cancelled and answered `503 timeout`, a body that takes
   over 60 s is answered `400`, a request head not read in 75 s closes the
@@ -77,6 +91,9 @@ together. Entries that break existing users start with **Breaking:**.
   in-process calls now get the same `500` instead of the panic itself, so a
   test that expected a handler's panic to reach it must check the status. A
   server built with `panic = "abort"` still exits.
+- `Db::connect("sqlite::memory:")` keeps its data. The pool closed its last
+  connection after 10 idle minutes, or 30 minutes in all, and the database
+  went with it.
 - Errors a page hides from the client are logged like the API's, and their
   envelope carries the `requestId`.
 

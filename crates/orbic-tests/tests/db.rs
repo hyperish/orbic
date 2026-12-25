@@ -286,3 +286,58 @@ async fn in_memory_databases_are_separate() {
     assert_eq!(a.query::<Project>().count().await.unwrap(), 1);
     assert_eq!(b.query::<Project>().count().await.unwrap(), 0);
 }
+
+/// `docs/01-dx-and-dsl.md` §4, 커넥션 풀: a request that finds the pool
+/// exhausted may be retried (nothing ran), unlike one that timed out.
+async fn exhausted_pool_over_http(url: &str) {
+    use hyve::api::Method;
+    use orbic::{Cache, OrbicApp, PoolConfig, TestClient};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        held: Notify,
+        release: Notify,
+    }
+    async fn hold(db: Ctx<Db>, gate: Ctx<Gate>) -> HyveResult<()> {
+        db.tx(|_| async {
+            gate.held.notify_one();
+            gate.release.notified().await;
+            Ok(())
+        })
+        .await
+    }
+    async fn touch(db: Ctx<Db>) -> HyveResult<()> {
+        db.tx(|_| async { Ok(()) }).await
+    }
+
+    let config = PoolConfig::default()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(200));
+    let client = TestClient::new(
+        OrbicApp::new()
+            .provide(Db::connect_with(url, config).await.unwrap())
+            .provide(Cache::in_memory())
+            .provide(Gate::default())
+            .route(Method::Get, "/hold", hold)
+            .route(Method::Get, "/touch", touch),
+    );
+    let gate = client.pipeline().provided::<Gate>().unwrap();
+    let (held, ()) = tokio::join!(client.get("/hold").send(), async {
+        gate.held.notified().await;
+        let r = client.get("/touch").send().await;
+        assert_eq!(r.status(), 503);
+        assert_eq!(r.error().code(), "service_unavailable");
+        assert_eq!(r.header("retry-after"), Some("1"));
+        gate.release.notify_one();
+    });
+    assert_eq!(held.status(), 204);
+    assert_eq!(client.get("/touch").send().await.status(), 204);
+}
+
+#[hyve::test]
+async fn an_exhausted_pool_is_a_retryable_503() {
+    let server = TempPostgres::new().await;
+    exhausted_pool_over_http(&server.url()).await;
+    exhausted_pool_over_http("sqlite::memory:").await;
+}
