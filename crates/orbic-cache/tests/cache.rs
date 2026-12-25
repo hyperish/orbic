@@ -197,7 +197,7 @@ async fn invalidating_a_tag_drops_its_entries() {
 fn a_value_loaded_before_an_invalidation_is_not_served_after_it() {
     let cache = Cache::in_memory();
     let open = Arc::new(AtomicBool::new(false));
-    let mut list = Box::pin(cache.get_or_try_init(key("projects"), opts(), || {
+    let mut list = pin!(cache.get_or_try_init(key("projects"), opts(), || {
         let wait = gate(&open);
         async move {
             wait.await;
